@@ -113,9 +113,11 @@ try:
 
         def __exit__(self, *args: Any) -> None:
             """Exit both Torch and FFI stream contexts."""
-            if self.torch_context:
-                self.torch_context.__exit__(*args)
-            self.ffi_context.__exit__(*args)
+            try:
+                if self.torch_context:
+                    self.torch_context.__exit__(*args)
+            finally:
+                self.ffi_context.__exit__(*args)
 
     def use_torch_stream(context: Any = None) -> TorchStreamContext:
         """Create an FFI stream context with a Torch stream or graph.
