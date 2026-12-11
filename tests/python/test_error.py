@@ -242,3 +242,23 @@ def test_restored_exception_can_propagate_through_ffi() -> None:
     fapply = tvm_ffi.convert(callback)
     with pytest.raises(ValueError, match="error XYZ"):
         fapply(1)
+
+
+@pytest.mark.parametrize("kind", ["OutOfMemoryError", "torch.OutOfMemoryError"])
+def test_torch_out_of_memory_error_kind(kind: str) -> None:
+    torch = pytest.importorskip("torch")
+    test_raise_error = tvm_ffi.get_global_func("testing.test_raise_error")
+
+    with pytest.raises(torch.cuda.OutOfMemoryError) as info:
+        test_raise_error(kind, "CUDA out of memory.")
+    assert info.value.__tvm_ffi_error__.kind == kind  # ty: ignore[unresolved-attribute]
+    assert info.value.__tvm_ffi_error__.message == "CUDA out of memory."  # ty: ignore[unresolved-attribute]
+
+
+@pytest.mark.parametrize("error_type", [BufferError, NotImplementedError])
+def test_builtin_error_kind(error_type: type[Exception]) -> None:
+    test_raise_error = tvm_ffi.get_global_func("testing.test_raise_error")
+
+    with pytest.raises(error_type) as info:
+        test_raise_error(error_type.__name__, "message")
+    assert type(info.value) is error_type
