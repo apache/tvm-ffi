@@ -47,6 +47,16 @@ def test_build_cpp() -> None:
     numpy.testing.assert_equal(x + 1, y)
 
 
+def test_load_inline_with_special_chars_in_build_path(tmp_path: pathlib.Path) -> None:
+    mod = tvm_ffi.cpp.load_inline(
+        name="kernel",
+        cpp_sources="int increment(int x) { return x + 1; }",
+        functions=["increment"],
+        build_directory=str(tmp_path / "kernel $cache"),
+    )
+    assert mod.increment(41) == 42
+
+
 def test_build_inline_with_metadata() -> None:  # noqa: PLR0915
     """Test functions with various input and output types."""
     # Keep module alive until all returned objects are destroyed

@@ -629,7 +629,8 @@ def _generate_ninja_build(  # noqa: PLR0915, PLR0912
     c_idx = cpp_idx = cuda_idx = 0
     for src in sorted(sources):
         ext = Path(src).suffix.lower()
-        escaped = src.replace(":", "$:")
+        # Ninja parses paths before handing them to the compiler. Escape literal dollars first.
+        escaped = src.replace("$", "$$").replace(" ", "$ ").replace(":", "$:")
         if ext in (".o", ".obj"):
             # Pre-compiled object file: pass directly to linker
             obj_files.append(escaped)
