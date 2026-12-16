@@ -111,7 +111,7 @@ can select a different toolchain without supplying runtime-library paths.
 ## Experimental ELF binding
 
 On little-endian Linux AArch64 with glibc 2.36+, an optional auditor packs short
-leaf functions from trusted shared libraries when glibc binds a PLT slot.
+functions from trusted shared libraries when glibc binds a PLT slot.
 The regular loader is unchanged. Build the auditor alongside the addon with
 `-DTVM_FFI_ORCJIT_BUILD_ELF_AUDIT=ON` or build it independently from this directory.
 
@@ -131,15 +131,28 @@ Copies share one aligned 2 MiB region with separate RW and RX views of a memfd.
 The original libraries retain their data and GOT. The region is independent of
 the ORC object allocator and lives until process exit.
 
-Only straight-line functions up to 1 KiB ending in `ret` are eligible. Each
-body must fit entirely inside the file-backed part of one read-execute
-`PT_LOAD` segment. All such segments are considered. The auditor adjusts
-in-range `adrp` references. Calls, branches, literal loads, unsupported
-bindings, contention and capacity limits leave the native path in place.
-`dlsym`, direct calls and `-fno-plt` do not trigger copying.
-Existing bindings remain valid after fork, but the child does
-not append to the parent's region. Copies have no registered unwind or debug
-information. Use only with code that tolerates this limitation.
+Each body must be at most 1 KiB of instructions within a single file-backed
+read-execute `PT_LOAD` segment and end in `ret` or an unconditional `b`.
+Internal branches keep their offsets. External branches must reach the original
+target with a direct branch, using a local branch stub for conditional exits.
+The auditor adjusts in-range `adr`, `adrp` and literal references to the original
+addresses. It leaves unsupported bodies and bindings native.
+
+At preinit the auditor opens and retains `libgcc_s.so.1` in the application's
+namespace. To copy a function with calls it needs that unwinder and an exact
+matching frame descriptor (FDE) in the GNU unwind index. It registers a rebased
+copy of the frame before returning the entry. Only ordinary DWARF32 `zR` frames
+with relative CFI advances and signed 32-bit PC-relative pointers are supported.
+Functions that need a personality routine or a language-specific exception
+table stay native. Leaf copies have no registered frames or debug information.
+
+For each new PLT root, the auditor checks up to four external `bl` sites for
+one same-library callee with a supported FDE. It can copy that callee even
+without an exported symbol and redirect calls inside the new root. Discovery
+stops after one hop. Other calls retain their original targets. Existing code
+and published copies are never patched. `dlsym` and non-PLT references do not
+trigger copying. Contention, capacity limits and new bindings after fork fall
+back to native code.
 
 ## Usage
 

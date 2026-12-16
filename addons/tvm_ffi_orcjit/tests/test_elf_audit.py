@@ -67,7 +67,7 @@ static void* check(const char* path, int flags, char** offsets, int count, int m
   }
   assert(run(0) == count + 1 && *counter == count + 1);
   assert(*slots[1] == first[1]);  // not called yet
-  if (flags == RTLD_LAZY && mask == 3 && !count) {
+  if (flags == RTLD_LAZY && mask == 7 && !count) {
     // A fork inherits existing copies but must not append to the shared mapping.
     pid_t child = fork();
     assert(child >= 0);
@@ -101,11 +101,24 @@ int main(int argc, char** argv) {
 """
 
 
-def test_elf_audit(tmp_path: Path) -> None:
-    """Pack selected leaves at dlopen or first call and leave other paths alone."""
+@pytest.fixture
+def audit(tmp_path: Path) -> Path:
+    """Build the standalone auditor for the target runtime."""
     libc, version = platform.libc_ver()
     if not _GUEST and (libc != "glibc" or tuple(map(int, version.split(".")[:2])) < (2, 36)):
         pytest.skip("Requires glibc 2.36+")
+    cc = shlex.split(os.environ.get("CC", "cc"))
+    path = tmp_path / "audit.so"
+    subprocess.run(
+        [*cc, "-shared", "-fPIC", "-O2", "-Wl,-z,now", _ROOT / "src/ffi/elf_audit.c", "-o", path],
+        check=True,
+    )
+    return path
+
+
+@pytest.mark.parametrize("frame_index", [True, False])
+def test_elf_audit(tmp_path: Path, audit: Path, frame_index: bool) -> None:
+    """Keep the non-leaf native if its unwind index is missing."""
     cc = shlex.split(os.environ.get("CC", "cc"))
     flags = ["-fPIC", "-shared", "-O2", "-Wl,-z,lazy", "-Wl,-rpath,$ORIGIN"]
 
@@ -127,6 +140,7 @@ def test_elf_audit(tmp_path: Path) -> None:
     """,
         "-fno-optimize-sibling-calls",
         "-Wl,--section-start=.extra=0x400000",
+        "-Wl,--eh-frame-hdr" if frame_index else "-Wl,--no-eh-frame-hdr",
     )
     # The second leaf must exercise a distinct, later executable segment.
     headers = subprocess.check_output(["readelf", "-lW", "two.so"], cwd=tmp_path, text=True)
@@ -149,11 +163,6 @@ def test_elf_audit(tmp_path: Path) -> None:
         text=True,
         check=True,
     )
-    audit = tmp_path / "audit.so"
-    subprocess.run(
-        [*cc, "-shared", "-fPIC", "-O2", "-Wl,-z,now", _ROOT / "src/ffi/elf_audit.c", "-o", audit],
-        check=True,
-    )
     relocations = subprocess.check_output(["readelf", "-rW", "client.so"], cwd=tmp_path, text=True)
     slots = {
         row.split()[4]: row.split()[0]
@@ -165,8 +174,8 @@ def test_elf_audit(tmp_path: Path) -> None:
         ("xone.so:two.so.1", False, 0),
         ("one.so", False, 1),
         ("one.so", True, 1),
-        ("one.so:two.so", True, 3),
-        ("one.so:two.so", False, 3),
+        ("one.so:two.so", True, 7 if frame_index else 3),
+        ("one.so:two.so", False, 7 if frame_index else 3),
     ]:
         env = os.environ.copy()
         for variable in ("LD_BIND_NOW", "LD_BIND_NOT", "LD_AUDIT"):
@@ -188,7 +197,117 @@ def test_elf_audit(tmp_path: Path) -> None:
             command, cwd=tmp_path, env=env, text=True, timeout=30
         ).splitlines()
         assert rows[0] == rows[1]
-        if mask == 3:
+        if mask in (3, 7):
             a, b = (int(word, 16) for word in rows[0].split())
             assert a != b and a >> 21 == b >> 21
             assert rows[0] != rows[2]  # dlclose + reload must not reuse old bindings
+
+
+def test_direct_callee(tmp_path: Path, audit: Path) -> None:
+    """Check both copied PCs, one-hop depth, native fallback and C++ unwinding."""
+    if _GUEST:
+        pytest.skip("Requires native AArch64 C++ runtime")
+    cc = shlex.split(os.environ.get("CC", "cc"))
+    cxx = shlex.split(os.environ.get("CXX", "c++"))
+    # Keep instruction boundaries and unwind rows deterministic. The callback
+    # records return addresses independently of the auditor and can throw.
+    provider = r"""
+    .text
+    .macro body name, target
+    .globl \name
+    .type \name,%function
+    \name:
+      .cfi_startproc
+      tbnz w0, #2, .Lcold
+      cbnz w0, 1f
+      ret
+    1:
+      stp x29, x30, [sp, #-16]!
+      .cfi_def_cfa_offset 16
+      .cfi_offset 29,-16
+      .cfi_offset 30,-8
+      mov x29, sp
+      bl \target
+      ldp x29, x30, [sp], #16
+      .cfi_def_cfa_offset 0
+      .cfi_restore 29
+      .cfi_restore 30
+      ret
+      .cfi_endproc
+    .size \name, .-\name
+    .endm
+    .hidden helper
+    .hidden inner
+    body audit_step, helper
+    body helper, inner
+    body inner, callback
+    .Lcold:
+      mov w0, #33
+      ret
+    .globl fallback
+    .type fallback,%function
+    fallback:
+      br x1
+    .size fallback, .-fallback
+    .section .note.GNU-stack,"",%progbits
+    """
+    client = """
+    extern int audit_step(int), fallback(int, int (*)(int));
+    static int identity(int x) {return x;}
+    int run(int x) { return x < 0 ? fallback(-x, identity) : audit_step(x); }
+    """
+    driver = r"""
+    #include <cassert>
+    #include <cstdint>
+    #include <dlfcn.h>
+    #include <unwind.h>
+    static uintptr_t pc[3];
+    static int n;
+    static _Unwind_Reason_Code collect(_Unwind_Context* ctx, void*) {
+      if (n >= 1 && n <= 3) pc[n-1] = _Unwind_GetIP(ctx);
+      ++n;
+      return n > 3 ? _URC_END_OF_STACK : _URC_NO_REASON;
+    }
+    extern "C" int callback(int x) {
+      if (x == 2) throw 42;
+      n = 0;
+      _Unwind_Backtrace(collect, nullptr);
+      return 11;
+    }
+    int main() {
+      void* h = dlopen("./client.so", RTLD_NOW);
+      assert(h);
+      auto run = (int (*)(int))dlsym(h, "run");
+      assert(run && run(-5) == 5 && run(0) == 0 && run(4) == 33 && run(1) == 11);
+      // Frames above callback are native inner, copied helper, copied audit_step.
+      uintptr_t native = (uintptr_t)dlsym(h,"audit_step");
+      assert(n == 4 && pc[0] >= native && pc[0] < native+128);
+      assert(pc[1] != pc[2] && pc[1] >> 21 == pc[2] >> 21);
+      assert(pc[2] < native || pc[2] >= native+128);
+      try { run(2); assert(false); } catch (int x) { assert(x == 42); }
+      assert(run(1) == 11);
+    }
+    """
+
+    def build(compiler: list[str], source: str, *args: str) -> None:
+        subprocess.run([*compiler, *args], input=source, text=True, cwd=tmp_path, check=True)
+
+    build(cc, provider, "-shared", "-fPIC", "-x", "assembler", "-", "-o", "provider.so")
+    build(
+        cc,
+        client,
+        "-shared",
+        "-fPIC",
+        "-x",
+        "c",
+        "-",
+        "-x",
+        "none",
+        "provider.so",
+        "-Wl,-rpath,$ORIGIN",
+        "-o",
+        "client.so",
+    )
+    build(cxx, driver, "-O0", "-rdynamic", "-x", "c++", "-", "-ldl", "-o", "driver")
+    env = dict(os.environ, LD_AUDIT=str(audit), TVM_FFI_ORCJIT_LAZY_DSOS="provider.so")
+    subprocess.run(["./driver"], env=env, check=True, cwd=tmp_path, timeout=30)
