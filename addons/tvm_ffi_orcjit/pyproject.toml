@@ -61,6 +61,7 @@ sdist.include = [
   "/CMakeLists.txt",
   "/cmake/**",
   "/src/**/*.h",
+  "/src/**/*.c",
   "/src/**/*.cc",
   "/src/**/*.cpp",
   "/python/**/*.py",

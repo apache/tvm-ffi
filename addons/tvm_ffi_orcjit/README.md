@@ -108,6 +108,34 @@ its `libstdc++.so.6` and optional `libstdc++_nonshared.a`, then keeps both local
 to the new JITDylib. Discovery is cached, and `load_module(..., cxx="g++-14")`
 can select a different toolchain without supplying runtime-library paths.
 
+## Experimental lazy ELF binding
+
+On little-endian Linux AArch64 with glibc 2.36+, an optional auditor packs short
+leaf functions from trusted shared libraries on their first lazy PLT binding.
+The regular loader is unchanged. Build the auditor alongside the addon with
+`-DTVM_FFI_ORCJIT_BUILD_ELF_AUDIT=ON` or build it independently from this directory.
+
+```bash
+cc -std=c11 -O2 -fPIC -shared -Wl,-z,now src/ffi/elf_audit.c -o libtvm_ffi_orcjit_audit.so
+TVM_FFI_ORCJIT_LAZY_DSOS=libA.so:libB.so \
+  LD_AUDIT="$PWD/libtvm_ffi_orcjit_audit.so" ./app
+```
+
+List exact provider basenames separated by colons. The auditor returns a copy
+to glibc, which caches the address in the caller's usual slot. It needs no
+function list, profile, per-call hook, Python or LLVM in the binding callback.
+Copies share one aligned 2 MiB region with separate RW and RX views of a memfd.
+The original libraries retain their data and GOT. The region is independent of
+the ORC object allocator and lives until process exit.
+
+Only straight-line functions up to 1 KiB ending in `ret` in the first RX segment
+are eligible. The auditor adjusts in-range `adrp` references. Calls, branches,
+literal loads, unsupported bindings, contention and capacity limits leave the
+native path in place. `dlsym`, eager binding, direct calls and `-fno-plt` do not
+trigger copying. Existing bindings remain valid after fork, but the child does
+not append to the parent's region. Copies have no registered unwind or debug
+information. Use only with code that tolerates this limitation.
+
 ## Usage
 
 ### Basic Example
