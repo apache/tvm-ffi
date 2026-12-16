@@ -14,7 +14,7 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-"""Exercise lazy ELF binding with real shared objects, independently of LLVM."""
+"""Exercise eager and lazy ELF binding with real shared objects, independently of LLVM."""
 
 from __future__ import annotations
 
@@ -62,11 +62,12 @@ static void* check(const char* path, int flags, char** offsets, int count, int m
     original[i] = dlsym(h, names[i]);
     assert(original[i]);
     first[i] = *slots[i];
-    assert((first[i] == original[i]) == (flags == RTLD_NOW));
+    if (flags == RTLD_NOW) assert((first[i] != original[i]) == !!(mask & (1 << i)));
+    else assert(first[i] != original[i]);
   }
   assert(run(0) == count + 1 && *counter == count + 1);
   assert(*slots[1] == first[1]);  // not called yet
-  if (mask == 3 && !count) {
+  if (flags == RTLD_LAZY && mask == 3 && !count) {
     // A fork inherits existing copies but must not append to the shared mapping.
     pid_t child = fork();
     assert(child >= 0);
@@ -77,7 +78,7 @@ static void* check(const char* path, int flags, char** offsets, int count, int m
   assert(run(1) == 14 && run(2) == 15);
   for (int i = 0; i < 3; ++i) {
     assert(dlsym(h, names[i]) == original[i]);
-    if (flags == RTLD_LAZY) assert(*slots[i] != first[i]);
+    assert((*slots[i] != first[i]) == (flags == RTLD_LAZY));
     assert((*slots[i] != original[i]) == !!(mask & (1 << i)));
     first[i] = *slots[i];
   }
@@ -100,8 +101,8 @@ int main(int argc, char** argv) {
 """
 
 
-def test_lazy_elf_audit(tmp_path: Path) -> None:
-    """Pack selected leaves on first binding and leave other paths alone."""
+def test_elf_audit(tmp_path: Path) -> None:
+    """Pack selected leaves at dlopen or first call and leave other paths alone."""
     libc, version = platform.libc_ver()
     if not _GUEST and (libc != "glibc" or tuple(map(int, version.split(".")[:2])) < (2, 36)):
         pytest.skip("Requires glibc 2.36+")
@@ -121,11 +122,16 @@ def test_lazy_elf_audit(tmp_path: Path) -> None:
     library(
         "two.so",
         """
-        __attribute__((noinline)) int twice(int x) { return 2*x; }
+        __attribute__((noinline, section(".extra"))) int twice(int x) { return 2*x; }
         int nested(int x) { return twice(x) + 1; }
     """,
         "-fno-optimize-sibling-calls",
+        "-Wl,--section-start=.extra=0x400000",
     )
+    # The second leaf must exercise a distinct, later executable segment.
+    headers = subprocess.check_output(["readelf", "-lW", "two.so"], cwd=tmp_path, text=True)
+    rx = [line.split() for line in headers.splitlines() if "LOAD" in line and " R E " in line]
+    assert len(rx) >= 2 and int(rx[-1][2], 16) == 0x400000
     library(
         "client.so",
         """
@@ -158,7 +164,8 @@ def test_lazy_elf_audit(tmp_path: Path) -> None:
         ("", False, 0),
         ("xone.so:two.so.1", False, 0),
         ("one.so", False, 1),
-        ("one.so:two.so", True, 0),
+        ("one.so", True, 1),
+        ("one.so:two.so", True, 3),
         ("one.so:two.so", False, 3),
     ]:
         env = os.environ.copy()

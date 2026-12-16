@@ -36,7 +36,9 @@
 enum { kRegion = 2 << 20, kMaxBody = 1024, kMaxProviders = 64, kSlots = 8192 };
 
 struct Provider {
-  uintptr_t start, end;
+  uintptr_t bias;
+  const Elf64_Phdr* phdr;
+  int count;
 };
 struct Entry {
   uintptr_t provider, original, copy;
@@ -107,16 +109,23 @@ unsigned int la_objopen(struct link_map* map, Lmid_t ns, uintptr_t* cookie) {
   if (num_providers == kMaxProviders || !Selected(map->l_name)) return LA_FLG_BINDFROM;
   const Elf64_Phdr* phdr;
   int count = dlinfo(map, RTLD_DI_PHDR, &phdr);
-  for (int i = 0; i < count; ++i) {
-    if (phdr[i].p_type != PT_LOAD || phdr[i].p_flags != (PF_R | PF_X)) continue;
-    if (!rx && !InitRegion()) break;
-    struct Provider* p = &providers[num_providers++];
-    p->start = map->l_addr + phdr[i].p_vaddr;
-    p->end = p->start + phdr[i].p_filesz;
-    *cookie = (uintptr_t)p;
-    return LA_FLG_BINDFROM | LA_FLG_BINDTO;
+  if (count <= 0 || (!rx && !InitRegion())) return LA_FLG_BINDFROM;
+  struct Provider* p = &providers[num_providers++];
+  *p = (struct Provider){map->l_addr, phdr, count};
+  *cookie = (uintptr_t)p;
+  return LA_FLG_BINDFROM | LA_FLG_BINDTO;
+}
+
+// The loader owns the headers for the lifetime of this binding. Keep each
+// file-backed RX segment separate so a body cannot span a gap or a data page.
+static int InCode(const struct Provider* p, uintptr_t src, size_t size) {
+  for (int i = 0; i < p->count; ++i) {
+    const Elf64_Phdr* h = &p->phdr[i];
+    if (h->p_type != PT_LOAD || h->p_flags != (PF_R | PF_X)) continue;
+    uintptr_t offset = src - (p->bias + h->p_vaddr);
+    if (offset < h->p_filesz && size <= h->p_filesz - offset) return 1;
   }
-  return LA_FLG_BINDFROM;
+  return 0;
 }
 
 // Accept straight-line leaves only. ADRP uses architectural 4 KiB pages,
@@ -173,11 +182,11 @@ uintptr_t la_symbind64(Elf64_Sym* sym, unsigned int ndx, uintptr_t* refcook, uin
   uintptr_t src = sym->st_value;
   size_t size = sym->st_size;
   const struct Provider* p = (const struct Provider*)*defcook;
-  // glibc marks eager JUMP_SLOT bindings with NOPLTENTER/EXIT. Also exclude
-  // dlsym, previous auditors' substitutions and non-function definitions.
-  if (*flags || !p || ELF64_ST_TYPE(sym->st_info) != STT_FUNC || !size || size > kMaxBody ||
-      ((src | size) & 3) || src < p->start || src >= p->end || size > p->end - src ||
-      getpid() != owner) {
+  // Accept lazy and eager JUMP_SLOT bindings, but never dlsym or a previous
+  // auditor's substitution. glibc installs the result in either case.
+  if ((*flags && *flags != (LA_SYMB_NOPLTENTER | LA_SYMB_NOPLTEXIT)) || !p ||
+      ELF64_ST_TYPE(sym->st_info) != STT_FUNC || !size || size > kMaxBody || ((src | size) & 3) ||
+      !InCode(p, src, size) || getpid() != owner) {
     return src;
   }
   // Do not block the loader on another thread (or reentrant binding).

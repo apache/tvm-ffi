@@ -213,7 +213,7 @@ if (ORC_RT_PATH)
 endif ()
 
 # ---- Optional standalone auditor ----
-option(TVM_FFI_ORCJIT_BUILD_ELF_AUDIT "Build the experimental AArch64 glibc lazy binder" OFF)
+option(TVM_FFI_ORCJIT_BUILD_ELF_AUDIT "Build the experimental AArch64 glibc auditor" OFF)
 if (TVM_FFI_ORCJIT_BUILD_ELF_AUDIT)
   add_library(tvm_ffi_orcjit_audit MODULE src/ffi/elf_audit.c)
   target_compile_features(tvm_ffi_orcjit_audit PRIVATE c_std_11)
