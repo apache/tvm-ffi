@@ -148,6 +148,15 @@ if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
   )
 endif ()
 
+# ---- Optional standalone auditor ----
+option(TVM_FFI_ORCJIT_BUILD_ELF_AUDIT "Build the experimental AArch64 glibc auditor" OFF)
+if (TVM_FFI_ORCJIT_BUILD_ELF_AUDIT)
+  add_library(tvm_ffi_orcjit_audit MODULE src/ffi/elf_audit.c)
+  target_compile_features(tvm_ffi_orcjit_audit PRIVATE c_std_11)
+  target_link_options(tvm_ffi_orcjit_audit PRIVATE "LINKER:-z,now")
+  install(TARGETS tvm_ffi_orcjit_audit LIBRARY DESTINATION lib)
+endif ()
+
 # ---- Install ----
 install(
   TARGETS tvm_ffi_orcjit
