@@ -39,6 +39,7 @@ struct Provider {
   uintptr_t bias;
   const Elf64_Phdr* phdr;
   int count;
+  int guarded;
   const uint32_t* eh;
   size_t eh_size;
 };
@@ -117,6 +118,7 @@ unsigned int la_objopen(struct link_map* map, Lmid_t ns, uintptr_t* cookie) {
   struct Provider* p = &providers[num_providers++];
   *p = (struct Provider){.bias = map->l_addr, .phdr = phdr, .count = count};
   for (int i = 0; i < count; ++i) {
+    if (phdr[i].p_type == PT_GNU_PROPERTY) p->guarded = 1;
     if (phdr[i].p_type == PT_GNU_EH_FRAME && phdr[i].p_filesz >= 12) {
       uintptr_t addr = p->bias + phdr[i].p_vaddr;
       if (!(addr & 3) && Contains(p, addr, phdr[i].p_filesz, PF_R)) {
@@ -142,27 +144,118 @@ void la_preinit(uintptr_t* cookie) {
 
 // The loader owns the headers for the lifetime of this binding. Do not cross
 // file-backed segments, even when adjacent mappings have the same permissions.
-static int Contains(const struct Provider* p, uintptr_t addr, size_t size, unsigned flags) {
+static size_t Available(const struct Provider* p, uintptr_t addr, unsigned flags) {
   for (int i = 0; i < p->count; ++i) {
     const Elf64_Phdr* h = &p->phdr[i];
     if (h->p_type != PT_LOAD || (h->p_flags & (flags | PF_W)) != flags) continue;
     uintptr_t offset = addr - (p->bias + h->p_vaddr);
-    if (offset < h->p_filesz && size <= h->p_filesz - offset) return 1;
+    if (offset < h->p_filesz) return h->p_filesz - offset;
   }
   return 0;
+}
+
+static int Contains(const struct Provider* p, uintptr_t addr, size_t size, unsigned flags) {
+  return size <= Available(p, addr, flags);
 }
 
 static int InCode(const struct Provider* p, uintptr_t src, size_t size) {
   return Contains(p, src, size, PF_R | PF_X);
 }
 
-// Only accept exact starts from the common GNU sorted .eh_frame_hdr table.
-// Support DWARF32 zR with PC-relative signed 32-bit PCs. No personalities,
-// language-specific exception tables or absolute addresses to rebase.
+// GNU C++ LSDAs use ULEB128 call-site entries. Keep the table (including
+// type data) in the DSO. An implicit landing base moves with the copied
+// frame. An explicit base, e.g. for split cold code, stays in the DSO.
+static int Uleb(const unsigned char** cursor, const unsigned char* end, unsigned* value) {
+  *value = 0;
+  for (unsigned shift = 0; shift <= 28 && *cursor < end; shift += 7) {
+    unsigned byte = *(*cursor)++;
+    if (shift == 28 && byte > 15) return 0;
+    *value |= (byte & 127) << shift;
+    if (byte < 128) return 1;
+  }
+  return 0;
+}
+
+static int CheckLSDA(const struct Provider* p, uintptr_t addr, size_t size) {
+  size_t room = Available(p, addr, PF_R);
+  if (room < 4) return 0;
+  const unsigned char* cur = (const unsigned char*)addr;
+  const unsigned char* end = cur + (room < 4096 ? room : 4096);
+  uintptr_t base = 0;
+  unsigned lp = *cur++;
+  if (lp != 0xff) {
+    if (lp != 0x1b || room < 8) return 0;
+    int32_t offset;
+    memcpy(&offset, cur, 4);
+    base = (uintptr_t)cur + offset;
+    if (!offset || !base) return 0;
+    cur += 4;
+  }
+  unsigned len;
+  if (*cur++ != 0xff && !Uleb(&cur, end, &len)) return 0;
+  if (cur == end || *cur++ != 1 || !Uleb(&cur, end, &len) || len > (size_t)(end - cur)) return 0;
+  end = cur + len;
+  while (cur < end) {
+    unsigned start, span, landing, action;
+    if (!Uleb(&cur, end, &start) || !Uleb(&cur, end, &span) || !Uleb(&cur, end, &landing) ||
+        !Uleb(&cur, end, &action) || start > size || span > size - start)
+      return 0;
+    if (landing &&
+        (((base + landing) & 3) || (base ? !InCode(p, base + landing, 4) : landing >= size)))
+      return 0;
+  }
+  return 1;
+}
+
 struct Frame {
   const uint32_t *cie, *fde;
   size_t cie_bytes, fde_bytes;
+  unsigned personality, lsda_width;
 };
+
+// Accept only the DWARF32 encodings we can rebase without moving CFI rows.
+// All offsets include the record length. DW_EH_PE_indirect personalities
+// reference the original slot, which the loader may still be relocating.
+static int DecodeFrame(const struct Provider* p, uintptr_t src, uintptr_t addr,
+                       struct Frame* frame) {
+  if ((addr & 3) || !Contains(p, addr, 16, PF_R)) return 0;
+  const uint32_t* f = (const uint32_t*)addr;
+  if (f[0] < 16 || f[0] > 512 || (f[0] & 3) || !Contains(p, addr, 4 + f[0], PF_R) ||
+      addr + 8 + (int32_t)f[2] != src || !f[3] || (f[3] & 3) || f[3] > kMaxBody)
+    return 0;
+  uintptr_t cie = addr + 4 - f[1];
+  if ((cie & 3) || !Contains(p, cie, 20, PF_R)) return 0;
+  const uint32_t* c = (const uint32_t*)cie;
+  const unsigned char* b = (const unsigned char*)c;
+  if (c[0] < 16 || c[0] > 64 || (c[0] & 3) || !Contains(p, cie, 4 + c[0], PF_R) || c[1] ||
+      b[8] != 1)
+    return 0;
+  unsigned pos;
+  if (!memcmp(b + 9, "zR", 3))
+    pos = 12;
+  else if (!memcmp(b + 9, "zPR", 4))
+    pos = 13;
+  else if (!memcmp(b + 9, "zPLR", 5))
+    pos = 14;
+  else
+    return 0;
+  unsigned personality = 0, width = 0;
+  if ((b[pos] & 128) || (b[pos + 1] & 128) || b[pos + 2] != 30) return 0;
+  unsigned aug = pos == 12 ? 1 : pos == 13 ? 6 : 7;
+  if (b[pos + 3] != aug || pos + 4 + aug > 4 + c[0] || b[pos + 3 + aug] != 0x1b) return 0;
+  if (pos > 12) {
+    if (b[pos + 4] != 0x9b) return 0;
+    personality = pos + 5;
+  }
+  if (pos == 14) {
+    unsigned enc = b[pos + 9];
+    if (enc != 0x1b && enc != 0x1c) return 0;
+    width = enc == 0x1b ? 4 : 8;
+  }
+  if ((f[4] & 255) != width || 17 + width > 4 + f[0]) return 0;
+  *frame = (struct Frame){c, f, 4 + c[0], 4 + f[0], personality, width};
+  return 1;
+}
 
 static int FindFrame(const struct Provider* p, uintptr_t src, struct Frame* frame) {
   const uint32_t* hdr = p->eh;
@@ -176,25 +269,8 @@ static int FindFrame(const struct Provider* p, uintptr_t src, struct Frame* fram
       lo = i + 1;
     else if (start > src)
       hi = i;
-    else {
-      uintptr_t addr = (uintptr_t)hdr + table[2 * i + 1];
-      if ((addr & 3) || !Contains(p, addr, 16, PF_R)) return 0;
-      const uint32_t* f = (const uint32_t*)addr;
-      if (f[0] < 16 || f[0] > 512 || (f[0] & 3) || !Contains(p, addr, 4 + f[0], PF_R) ||
-          addr + 8 + (int32_t)f[2] != src || !f[3] || (f[3] & 3) || f[3] > kMaxBody ||
-          (f[4] & 255) != 0)
-        return 0;
-      uintptr_t cie = addr + 4 - f[1];
-      if ((cie & 3) || !Contains(p, cie, 20, PF_R)) return 0;
-      const uint32_t* c = (const uint32_t*)cie;
-      const unsigned char* bytes = (const unsigned char*)c;
-      if (c[0] < 16 || c[0] > 64 || (c[0] & 3) || !Contains(p, cie, 4 + c[0], PF_R) || c[1] ||
-          c[2] != 0x00527a01 || (bytes[12] & 128) || (bytes[13] & 128) || bytes[14] != 30 ||
-          bytes[15] != 1 || bytes[16] != 0x1b)
-        return 0;
-      *frame = (struct Frame){c, f, 4 + c[0], 4 + f[0]};
-      return 1;
-    }
+    else
+      return DecodeFrame(p, src, (uintptr_t)hdr + table[2 * i + 1], frame);
   }
   return 0;
 }
@@ -209,8 +285,74 @@ static int Fits(int64_t delta, unsigned bits) {
   return delta >= -limit && delta < limit;
 }
 
+// Re-encode an unaligned PC-relative field at its new address. A null
+// LSDA stays null. The personality pointer names a slot, not its contents.
+static int Rebase(const struct Provider* p, uintptr_t from, size_t to, unsigned width,
+                  size_t body_size) {
+  int64_t delta = 0;
+  memcpy(&delta, (const void*)from, width);
+  if (width == 4) delta = (int32_t)delta;
+  if (!delta) return body_size != 0;
+  uintptr_t addr = from + delta;
+  if (body_size) {
+    if (!CheckLSDA(p, addr, body_size)) return 0;
+  } else if ((addr & 7) || (!Contains(p, addr, 8, PF_R | PF_W) && !Contains(p, addr, 8, PF_R))) {
+    return 0;
+  }
+  delta = (int64_t)addr - (int64_t)(uintptr_t)(rx + to);
+  if (width == 4 && (!Fits(delta, 32) || !delta)) return 0;
+  memcpy(rw + to, &delta, width);
+  return 1;
+}
+
+// AAPCS64 reserves IP0 for veneers at call boundaries. A cold exit may
+// instead carry live values. Accept only a short straight-line path to a
+// return or call that cannot read x16. Reject uncertain operand encodings.
+static int CanClobberIP0(const struct Provider* p, uintptr_t pc) {
+  for (int i = 0; i < 24; ++i, pc += 4) {
+    if (!InCode(p, pc, 4)) return 0;
+    uint32_t w = *(const uint32_t*)pc;
+    if (w == 0xd65f03c0 || w >> 26 == 0x25) return 1;                  // RET, BL
+    if ((w & 0xfffffc1f) == 0xd63f0000) return ((w >> 5) & 31) != 16;  // BLR
+    if ((w & 0x9f00001f) == 0x90000010) return 1;                      // ADRP X16 overwrites IP0.
+    // Integer data processing, ordinary loads/stores and register pairs.
+    unsigned group = (w >> 25) & 15;
+    if (group != 8 && group != 9 && group != 5 && group != 13 && (w & 0x3a000000) != 0x28000000 &&
+        (w & 0x3b000000) != 0x39000000)
+      return 0;
+    if ((w & 31) == 16 || ((w >> 5) & 31) == 16 || ((w >> 10) & 31) == 16 || ((w >> 16) & 31) == 16)
+      return 0;
+  }
+  return 0;
+}
+
+// Try a direct B first. Otherwise use a local literal veneer. BL sets LR
+// at the original call site in the copy, so the veneer must end in BR.
+static int ExitBranch(const struct Provider* p, uintptr_t target, uintptr_t dst, uint32_t* out,
+                      size_t* end, size_t site, int call) {
+  int64_t d = ((int64_t)target - (int64_t)(dst + 4 * site)) / 4;
+  if (Fits(d, 26)) {
+    if (site == *end) {
+      if (used + 4 * (*end + 1) > kRegion) return 0;
+      ++*end;
+    }
+    out[site] = (call ? 0x94000000u : 0x14000000u) | ((uint32_t)d & 0x3ffffff);
+    return 1;
+  }
+  if (used + 4 * (*end + 4) > kRegion || !InCode(p, target, 4)) return 0;
+  // Be conservative about guarded pages, including non-entry cold blocks.
+  if (p->guarded && *(const uint32_t*)target != 0xd503245f) return 0;
+  if (!call && !CanClobberIP0(p, target)) return 0;
+  if (site != *end) out[site] = (call ? 0x94000000u : 0x14000000u) | (uint32_t)(*end - site);
+  out[*end] = 0x58000050;      // LDR X16, .+8
+  out[*end + 1] = 0xd61f0200;  // BR X16
+  memcpy(out + *end + 2, &target, sizeof(target));
+  *end += 4;
+  return 1;
+}
+
 // Emit one body without changing instruction offsets (including CFI locations).
-// Out-of-line conditional targets use a nearby B, preserving all registers.
+// Conditional exits branch to a local stub. Keep all stubs after the body.
 // Failure leaves the unpublished tail available to the next binding.
 static uintptr_t Emit(const struct Provider* p, uintptr_t src, size_t size,
                       const struct Frame* known) {
@@ -219,12 +361,20 @@ static uintptr_t Emit(const struct Provider* p, uintptr_t src, size_t size,
   uintptr_t dst = (uintptr_t)(rx + used);
   if (size > kRegion - used || !InCode(p, src, size)) return 0;
   size_t n = size / 4, end = n;
-  if (in[n - 1] != 0xd65f03c0 && (in[n - 1] >> 26) != 5) return 0;
-  int calls = 0;
+  uint32_t last = in[n - 1];
+  int final_call = (last >> 26) == 0x25 || (last & 0xfffffc1f) == 0xd63f0000;
+  if (!final_call && last != 0xd65f03c0 && (last >> 26) != 5) return 0;
+  int calls = final_call;
   for (size_t i = 0; i < n; ++i) {
     uint32_t w = in[i];
     uintptr_t pc = src + 4 * i;
-    if ((w & 0x1f000000) == 0x10000000) {  // ADR, ADRP (architectural 4 KiB pages)
+    if (final_call && i + 1 == n) {
+      // Resume at the original last call (often _Unwind_Resume). Never
+      // return into the appended stubs or change the indirect target register.
+      int64_t d = ((int64_t)src - (int64_t)dst) / 4;
+      if (!Fits(d, 26)) return 0;
+      w = 0x14000000 | ((uint32_t)d & 0x3ffffff);
+    } else if ((w & 0x1f000000) == 0x10000000) {  // ADR, ADRP (architectural 4 KiB pages)
       int shift = w >> 31 ? 12 : 0;
       int64_t d = Signed(((w >> 5) & 0x7ffff) << 2 | ((w >> 29) & 3), 21);
       d += (int64_t)(pc >> shift) - (int64_t)((dst + 4 * i) >> shift);
@@ -239,19 +389,16 @@ static uintptr_t Emit(const struct Provider* p, uintptr_t src, size_t size,
       calls |= w >> 31;
       uintptr_t target = pc + Signed(w, 26) * 4;
       if (target - src >= size) {
-        int64_t d = ((int64_t)target - (int64_t)(dst + 4 * i)) / 4;
-        if (!Fits(d, 26)) return 0;
-        w = (w & 0xfc000000) | ((uint32_t)d & 0x3ffffff);
+        if (!ExitBranch(p, target, dst, out, &end, i, w >> 31)) return 0;
+        continue;
       }
     } else if ((w & 0xff000010) == 0x54000000 || (w & 0x7c000000) == 0x34000000) {
       // B.cond, CBZ/CBNZ, TBZ/TBNZ.
       unsigned bits = (w & 0x7e000000) == 0x36000000 ? 14 : 19;
       uintptr_t target = pc + Signed(w >> 5, bits) * 4;
       if (target - src >= size) {
-        int64_t d = ((int64_t)target - (int64_t)(dst + 4 * end)) / 4;
-        if (!Fits(d, 26) || used + 4 * (end + 1) > kRegion) return 0;
         w = (w & ~(((1u << bits) - 1) << 5)) | ((uint32_t)(end - i) << 5);
-        out[end++] = 0x14000000 | ((uint32_t)d & 0x3ffffff);
+        if (!ExitBranch(p, target, dst, out, &end, end, 0)) return 0;
       }
     } else if ((w & 0xfffffc1f) == 0xd63f0000) {  // BLR
       calls = 1;
@@ -271,6 +418,11 @@ static uintptr_t Emit(const struct Provider* p, uintptr_t src, size_t size,
     if (bytes > kRegion - used) return 0;
     memcpy(rw + used + c, known->cie, known->cie_bytes);
     memcpy(rw + used + f, known->fde, known->fde_bytes);
+    unsigned off = known->personality;
+    if (off && !Rebase(p, (uintptr_t)known->cie + off, used + c + off, 4, 0)) return 0;
+    if (known->lsda_width &&
+        !Rebase(p, (uintptr_t)known->fde + 17, used + f + 17, known->lsda_width, size))
+      return 0;
     out[f / 4 + 1] = f + 4 - c;
     out[f / 4 + 2] = -(uint32_t)(f + 8);
     out[bytes / 4 - 1] = 0;
@@ -299,7 +451,7 @@ static uintptr_t GetOrCopy(const struct Provider* p, uintptr_t src, size_t size,
       uint32_t* out = (uint32_t*)(rw + (dst - (uintptr_t)rx));
       uintptr_t chosen = 0, copy = 0;
       int attempts = 0;
-      for (size_t j = 0; j < size / 4; ++j) {
+      for (size_t j = 0; j + 1 < size / 4; ++j) {
         if ((in[j] >> 26) != 0x25) continue;  // BL
         uintptr_t target = src + 4 * j + Signed(in[j], 26) * 4;
         if (target - src < size) continue;
@@ -309,7 +461,7 @@ static uintptr_t GetOrCopy(const struct Provider* p, uintptr_t src, size_t size,
           copy = GetOrCopy(p, target, frame.fde[3], &frame);
           if (copy != target) chosen = target;
         }
-        if (target == chosen) {
+        if (chosen && target == chosen) {
           out[j] = 0x94000000 | (((copy - (dst + 4 * j)) >> 2) & 0x3ffffff);
         }
       }

@@ -251,17 +251,27 @@ def test_direct_callee(tmp_path: Path, audit: Path) -> None:
     .size fallback, .-fallback
     .section .note.GNU-stack,"",%progbits
     """
+    catcher = """
+    extern "C" int callback(int);
+    extern "C" int audit_catcher(int x) {
+      try { return callback(x); }
+      catch (int v) { return v + 1; }
+    }
+    """
     client = """
-    extern int audit_step(int), fallback(int, int (*)(int));
+    extern int audit_step(int), fallback(int, int (*)(int)), audit_catcher(int);
     static int identity(int x) {return x;}
-    int run(int x) { return x < 0 ? fallback(-x, identity) : audit_step(x); }
+    int run(int x) {
+      if (x == 3) return audit_catcher(x);
+      return x < 0 ? fallback(-x, identity) : audit_step(x);
+    }
     """
     driver = r"""
     #include <cassert>
     #include <cstdint>
     #include <dlfcn.h>
     #include <unwind.h>
-    static uintptr_t pc[3];
+    static uintptr_t pc[3], throwing_pc;
     static int n;
     static _Unwind_Reason_Code collect(_Unwind_Context* ctx, void*) {
       if (n >= 1 && n <= 3) pc[n-1] = _Unwind_GetIP(ctx);
@@ -269,6 +279,10 @@ def test_direct_callee(tmp_path: Path, audit: Path) -> None:
       return n > 3 ? _URC_END_OF_STACK : _URC_NO_REASON;
     }
     extern "C" int callback(int x) {
+      if (x == 3) {
+        throwing_pc = (uintptr_t)__builtin_return_address(0);
+        throw 42;
+      }
       if (x == 2) throw 42;
       n = 0;
       _Unwind_Backtrace(collect, nullptr);
@@ -285,6 +299,8 @@ def test_direct_callee(tmp_path: Path, audit: Path) -> None:
       assert(pc[1] != pc[2] && pc[1] >> 21 == pc[2] >> 21);
       assert(pc[2] < native || pc[2] >= native+128);
       try { run(2); assert(false); } catch (int x) { assert(x == 42); }
+      // The catch handler belongs to the copied C++ function itself.
+      assert(run(3) == 43 && throwing_pc >> 21 == pc[2] >> 21);
       assert(run(1) == 11);
     }
     """
@@ -292,7 +308,8 @@ def test_direct_callee(tmp_path: Path, audit: Path) -> None:
     def build(compiler: list[str], source: str, *args: str) -> None:
         subprocess.run([*compiler, *args], input=source, text=True, cwd=tmp_path, check=True)
 
-    build(cc, provider, "-shared", "-fPIC", "-x", "assembler", "-", "-o", "provider.so")
+    build(cc, provider, "-c", "-fPIC", "-x", "assembler", "-", "-o", "provider.o")
+    build(cxx, catcher, "-shared", "-fPIC", "provider.o", "-x", "c++", "-", "-o", "provider.so")
     build(
         cc,
         client,
@@ -311,3 +328,65 @@ def test_direct_callee(tmp_path: Path, audit: Path) -> None:
     build(cxx, driver, "-O0", "-rdynamic", "-x", "c++", "-", "-ldl", "-o", "driver")
     env = dict(os.environ, LD_AUDIT=str(audit), TVM_FFI_ORCJIT_LAZY_DSOS="provider.so")
     subprocess.run(["./driver"], env=env, check=True, cwd=tmp_path, timeout=30)
+
+
+def test_relocation_guards(tmp_path: Path, audit: Path) -> None:
+    """Exercise far branches and reject live IP0 and invalid landing pads."""
+    if _GUEST:
+        pytest.skip("Requires native AArch64 mappings")
+    source = r"""
+    #include "elf_audit.c"
+    #include <assert.h>
+    int main(void) {
+      // Two destinations at a low address, outside the direct branch range.
+      uint32_t code[] = {0x11000c00, 0xd65f03c0,   // ADD W0,W0,#3; RET
+                         0xaa1003e0, 0xd65f03c0};  // MOV X0,X16; RET
+      char* page = mmap((void*)0x10000000, sizeof(code), PROT_READ|PROT_WRITE,
+                        MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+      assert(page != MAP_FAILED);
+      memcpy(page, code, sizeof(code));
+      __builtin___clear_cache(page, page + sizeof(code));
+      assert(!mprotect(page, sizeof(code), PROT_READ|PROT_EXEC));
+      uintptr_t target = (uintptr_t)page;
+      Elf64_Phdr ph = {.p_type=PT_LOAD, .p_flags=PF_R|PF_X, .p_filesz=sizeof(code)};
+      struct Provider p = {.bias=target, .phdr=&ph, .count=1};
+      assert(InitRegion());
+      assert((uintptr_t)rx > target + (1 << 27));
+      uint32_t* out = (uint32_t*)rw;
+      size_t end = 4;
+      assert(!ExitBranch(&p,target+8,(uintptr_t)rx,out,&end,0,0));
+      assert(end == 4);
+      out[0] = 0xa9bf7bfd;  // STP x29,x30,[sp,#-16]!
+      assert(ExitBranch(&p,target,(uintptr_t)rx,out,&end,1,1));
+      out[2] = 0xa8c17bfd;  // LDP x29,x30,[sp],#16
+      out[3] = 0xd65f03c0;
+      size_t tail = end++;
+      assert(ExitBranch(&p,target,(uintptr_t)rx,out,&end,tail,0));
+      __builtin___clear_cache(rw,rw+4*end);
+      __builtin___clear_cache(rx,rx+4*end);
+      assert(((int (*)(int))rx)(4) == 7);
+      assert(((int (*)(int))(rx+4*tail))(5) == 8);
+
+      // One call site at [0,4), with an implicit landing base.
+      unsigned char lsda[] = {0xff,0xff,1,4,0,4,4,0};
+      p.bias = (uintptr_t)lsda;
+      ph.p_flags = PF_R;
+      ph.p_filesz = sizeof(lsda);
+      assert(CheckLSDA(&p,p.bias,8));
+      assert(!CheckLSDA(&p,p.bias,4));  // landing outside copy
+      lsda[6] = 3;
+      assert(!CheckLSDA(&p,p.bias,8));  // unaligned landing
+      lsda[6] = 4;
+      --ph.p_filesz;
+      assert(!CheckLSDA(&p,p.bias,8));  // truncated call-site table
+    }
+    """
+    cc = shlex.split(os.environ.get("CC", "cc"))
+    subprocess.run(
+        [*cc, "-I", _ROOT / "src/ffi", "-x", "c", "-", "-o", "far"],
+        cwd=tmp_path,
+        input=source,
+        text=True,
+        check=True,
+    )
+    subprocess.run(["./far"], cwd=tmp_path, check=True, timeout=30)

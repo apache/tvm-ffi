@@ -132,19 +132,26 @@ The original libraries retain their data and GOT. The region is independent of
 the ORC object allocator and lives until process exit.
 
 Each body must be at most 1 KiB of instructions within a single file-backed
-read-execute `PT_LOAD` segment and end in `ret` or an unconditional `b`.
-Internal branches keep their offsets. External branches must reach the original
-target with a direct branch, using a local branch stub for conditional exits.
-The auditor adjusts in-range `adr`, `adrp` and literal references to the original
-addresses. It leaves unsupported bodies and bindings native.
+read-execute `PT_LOAD` segment. Internal branches keep their offsets.
+Out-of-range calls use a local veneer that loads the original address into
+`x16` and branches there. For non-call exits, a bounded scan must first show
+that `x16` can be overwritten. Uncertain register use or incompatible landing
+instructions on potentially guarded pages cause native fallback. Supported
+endings include `ret`, unconditional `b` and a final call reachable by direct
+branch back to that instruction in the original body. The auditor adjusts
+in-range `adr`, `adrp` and literal references to the original addresses.
 
 At preinit the auditor opens and retains `libgcc_s.so.1` in the application's
 namespace. To copy a function with calls it needs that unwinder and an exact
 matching frame descriptor (FDE) in the GNU unwind index. It registers a rebased
-copy of the frame before returning the entry. Only ordinary DWARF32 `zR` frames
-with relative CFI advances and signed 32-bit PC-relative pointers are supported.
-Functions that need a personality routine or a language-specific exception
-table stay native. Leaf copies have no registered frames or debug information.
+copy of the frame before returning the entry. It handles DWARF32 `zR`, `zPR`
+and `zPLR` frames with relative CFI advances and 32-bit PC-relative code
+pointers. For supported C++ frames it rebases references to the original
+personality slot and language-specific data area (LSDA). Only ULEB128 call
+sites with a verified landing pad in the copy or an explicit PC-relative
+base in the original library qualify. Unsupported encodings, displacements
+and call-site tables fall back to native code. Leaf copies have no registered
+frames or debug information.
 
 For each new PLT root, the auditor checks up to four external `bl` sites for
 one same-library callee with a supported FDE. It can copy that callee even
