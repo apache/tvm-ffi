@@ -132,18 +132,21 @@ class FileLock:
         """
         if self._file_descriptor is not None:
             raise RuntimeError("Lock is already held by this instance.")
-        start_time = time.time()
-        while True:
-            if self.acquire():
-                return True
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while not self.acquire():
+            if deadline is None:
+                time.sleep(poll_interval)
+                continue
 
-            # Check for timeout
-            if timeout is not None and (time.time() - start_time) > timeout:
-                raise TimeoutError(
-                    f"Failed to acquire lock on '{self.lock_file_path}' after {timeout} seconds."
-                )
-
-            time.sleep(poll_interval)
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(poll_interval, remaining))
+                if time.monotonic() < deadline:
+                    continue
+            raise TimeoutError(
+                f"Failed to acquire lock on '{self.lock_file_path}' after {timeout} seconds."
+            )
+        return True
 
     def release(self) -> None:
         """Releases the lock and closes the file descriptor."""
