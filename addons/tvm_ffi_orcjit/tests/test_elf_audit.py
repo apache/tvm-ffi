@@ -338,6 +338,21 @@ def test_relocation_guards(tmp_path: Path, audit: Path) -> None:
     #include "elf_audit.c"
     #include <assert.h>
     int main(void) {
+      // ADRP x0, .; LDR x0, [x0,#1752]; ADD x23,sp,#208; BLR x0
+      uint32_t call[] = {0x90000000, 0xf9436c00, 0x910343f7, 0xd63f0000};
+      assert(CallSlot(call+3,call) == ((uintptr_t)call & ~(uintptr_t)4095) + 1752);
+      assert(!CallSlot(call+3,call+1));  // missing ADRP
+      call[2] = 0x910343e0;  // ADD writes x0
+      assert(!CallSlot(call+3,call));
+      call[2] = 0x14000001;  // control flow
+      assert(!CallSlot(call+3,call));
+      call[2] = 0xd63f0020;  // BLR x1 may clobber x0
+      assert(!CallSlot(call+3,call));
+      // A callee-saved register can carry a GOT target across a call.
+      uint32_t saved[] = {0x90000013, 0xf9457e73, 0xaa1803e0, 0xd63f0020,
+                          0x38766aa1, 0x2a1603e0, 0xd63f0260};
+      assert(CallSlot(saved+6,saved) == ((uintptr_t)saved & ~(uintptr_t)4095) + 2808);
+
       // Two destinations at a low address, outside the direct branch range.
       uint32_t code[] = {0x11000c00, 0xd65f03c0,   // ADD W0,W0,#3; RET
                          0xaa1003e0, 0xd65f03c0};  // MOV X0,X16; RET
@@ -390,3 +405,98 @@ def test_relocation_guards(tmp_path: Path, audit: Path) -> None:
         check=True,
     )
     subprocess.run(["./far"], cwd=tmp_path, check=True, timeout=30)
+
+
+def test_non_plt_got(tmp_path: Path, audit: Path) -> None:
+    """Exercise a real GLOB_DAT call, shared data, opt-in, RELRO and reload."""
+    if _GUEST:
+        pytest.skip("Requires native AArch64 glibc")
+    cc = shlex.split(os.environ.get("CC", "cc"))
+
+    def build(name: str, source: str, *args: str) -> None:
+        subprocess.run(
+            [*cc, "-O2", "-fPIC", "-x", "c", "-", "-x", "none", *args, "-o", name],
+            input=source,
+            cwd=tmp_path,
+            check=True,
+            text=True,
+        )
+
+    build(
+        "provider.so",
+        "int value; int bump(void) { return ++value; }",
+        "-shared",
+        "-fasynchronous-unwind-tables",
+    )
+    driver = r"""
+    #define _GNU_SOURCE
+    #include <assert.h>
+    #include <link.h>
+    #include <stdlib.h>
+    #include <stdio.h>
+    int main(int argc, char** argv) {
+      for (int pass=0; pass<2; ++pass) {
+        void* h = dlopen("./client.so", pass ? RTLD_LAZY : RTLD_NOW);
+        assert(h);
+        struct link_map* map;
+        assert(!dlinfo(h, RTLD_DI_LINKMAP, &map));
+        uintptr_t slot = map->l_addr + strtoull(argv[1],NULL,16);
+        int (*run)(void) = dlsym(h,"run");
+        void* target = *(void**)slot;
+        assert((target != dlsym(h,"bump")) == atoi(argv[2]));
+        int* value = dlsym(h,"value");
+        *value = 10;
+        assert(run() == 11 && *value == 11 && *(void**)slot == target);
+        FILE* maps = fopen("/proc/self/maps","r");
+        char line[512], perm[5];
+        unsigned long lo, hi;
+        int found = 0;
+        while (fgets(line,sizeof(line),maps)) {
+          if (sscanf(line,"%lx-%lx %4s",&lo,&hi,perm)==3 && lo<=slot && slot<hi) {
+            assert((perm[1]=='w') == atoi(argv[3]));
+            found = 1;
+          }
+        }
+        assert(found);
+        fclose(maps);
+        dlclose(h);
+      }
+    }
+    """
+    build("driver", driver, "-ldl")
+    for relro in ("relro", "norelro"):
+        build(
+            "client.so",
+            "extern int bump(void); int run(void) { return bump(); }",
+            "-shared",
+            "-fno-plt",
+            "-fno-optimize-sibling-calls",
+            "provider.so",
+            "-Wl,-rpath,$ORIGIN",
+            f"-Wl,-z,{relro}",
+        )
+        relocs = subprocess.check_output(["readelf", "-rW", "client.so"], cwd=tmp_path, text=True)
+        (slot,) = [
+            line.split()[0]
+            for line in relocs.splitlines()
+            if "R_AARCH64_GLOB_DAT" in line and " bump " in line
+        ]
+        for enabled, dsos in [
+            ("0", "client.so:provider.so"),
+            ("1", "client.so"),
+            ("1", "client.so:provider.so"),
+        ]:
+            moved = relro == "relro" and enabled == "1" and "provider.so" in dsos
+            env = dict(
+                os.environ,
+                LD_AUDIT=str(audit),
+                TVM_FFI_ORCJIT_LAZY_DSOS=dsos,
+                TVM_FFI_ORCJIT_GOT=enabled,
+            )
+            subprocess.run(
+                ["./driver", slot, str(int(moved)), str(int(relro == "norelro"))],
+                cwd=tmp_path,
+                env=env,
+                check=True,
+                timeout=30,
+            )

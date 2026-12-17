@@ -33,7 +33,14 @@
 #error "The experimental ELF auditor requires glibc 2.36 or later"
 #endif
 
-enum { kRegion = 2 << 20, kMaxBody = 1024, kMaxProviders = 64, kSlots = 8192 };
+enum {
+  kRegion = 2 << 20,
+  kMaxBody = 1024,
+  kMaxProviders = 64,
+  kSlots = 8192,
+  kScanBytes = 64 << 10,
+  kGOTBudget = 64 << 10
+};
 
 struct Provider {
   uintptr_t bias;
@@ -42,6 +49,9 @@ struct Provider {
   int guarded;
   const uint32_t* eh;
   size_t eh_size;
+  const Elf64_Dyn* dynamic;
+  uintptr_t relro, relro_end;
+  unsigned char* calls;
 };
 struct Entry {
   uintptr_t provider, original, copy;
@@ -57,6 +67,8 @@ static pid_t owner;
 static char* rw;
 static char* rx;
 static size_t used;
+static size_t page_size;
+static void BindGOT(void);
 
 static int Selected(const char* path) {
   const char* base = strrchr(path, '/');
@@ -73,7 +85,7 @@ static int Selected(const char* path) {
 }
 
 // Pack multiple DSOs into one aligned region without changing permissions on
-// published code or the original DSOs. No file descriptor survives setup.
+// published code. No file descriptor survives setup.
 static int InitRegion(void) {
   int fd = memfd_create("tvm-ffi-orcjit", MFD_CLOEXEC);
   if (fd < 0) return 0;
@@ -116,8 +128,12 @@ unsigned int la_objopen(struct link_map* map, Lmid_t ns, uintptr_t* cookie) {
   int count = dlinfo(map, RTLD_DI_PHDR, &phdr);
   if (count <= 0) return LA_FLG_BINDFROM;
   struct Provider* p = &providers[num_providers++];
-  *p = (struct Provider){.bias = map->l_addr, .phdr = phdr, .count = count};
+  *p = (struct Provider){.bias = map->l_addr, .phdr = phdr, .count = count, .dynamic = map->l_ld};
   for (int i = 0; i < count; ++i) {
+    if (phdr[i].p_type == PT_GNU_RELRO) {
+      p->relro = p->bias + phdr[i].p_vaddr;
+      p->relro_end = p->relro + phdr[i].p_memsz;
+    }
     if (phdr[i].p_type == PT_GNU_PROPERTY) p->guarded = 1;
     if (phdr[i].p_type == PT_GNU_EH_FRAME && phdr[i].p_filesz >= 12) {
       uintptr_t addr = p->bias + phdr[i].p_vaddr;
@@ -140,6 +156,16 @@ void la_preinit(uintptr_t* cookie) {
   (void)cookie;
   void* handle = dlmopen(LM_ID_BASE, "libgcc_s.so.1", RTLD_NOW | RTLD_LOCAL);
   if (handle) register_frame = dlsym(handle, "__register_frame");
+  const char* got = getenv("TVM_FFI_ORCJIT_GOT");
+  if (got && !strcmp(got, "1") && register_frame) {
+    page_size = getpagesize();
+    BindGOT();
+  }
+}
+
+unsigned int la_objclose(uintptr_t* cookie) {
+  if (*cookie) ((struct Provider*)*cookie)->dynamic = NULL;
+  return 0;
 }
 
 // The loader owns the headers for the lifetime of this binding. Do not cross
@@ -435,7 +461,7 @@ static uintptr_t Emit(const struct Provider* p, uintptr_t src, size_t size,
 
 // Reuse the same table for roots and at most one direct local callee per
 // root. A callee may be hidden, but must start at its own verified FDE.
-// Never follow a second level, change a published body or patch a native DSO.
+// Never follow a second level or change published code.
 static uintptr_t GetOrCopy(const struct Provider* p, uintptr_t src, size_t size,
                            const struct Frame* child) {
   size_t slot = ((src >> 4) ^ (src >> 16)) % kSlots;
@@ -443,6 +469,7 @@ static uintptr_t GetOrCopy(const struct Provider* p, uintptr_t src, size_t size,
     struct Entry* entry = &entries[(slot + i) % kSlots];
     if (entry->provider == (uintptr_t)p && entry->original == src) return entry->copy;
     if (entry->provider) continue;
+    if (!size) return src;  // Lookup only when the allocation budget is exhausted.
     uintptr_t dst = Emit(p, src, size, child);
     if (!dst) return src;
     *entry = (struct Entry){(uintptr_t)p, src, dst};
@@ -471,6 +498,16 @@ static uintptr_t GetOrCopy(const struct Provider* p, uintptr_t src, size_t size,
   return src;
 }
 
+static uintptr_t Publish(const struct Provider* p, uintptr_t src, size_t size) {
+  size_t start = used;
+  uintptr_t result = (rx || InitRegion()) ? GetOrCopy(p, src, size, NULL) : src;
+  if (used != start) {
+    __builtin___clear_cache(rw + start, rw + used);
+    __builtin___clear_cache(rx + start, rx + used);
+  }
+  return result;
+}
+
 uintptr_t la_symbind64(Elf64_Sym* sym, unsigned int ndx, uintptr_t* refcook, uintptr_t* defcook,
                        unsigned int* flags, const char* name) {
   (void)ndx;
@@ -479,6 +516,10 @@ uintptr_t la_symbind64(Elf64_Sym* sym, unsigned int ndx, uintptr_t* refcook, uin
   uintptr_t src = sym->st_value;
   size_t size = sym->st_size;
   const struct Provider* p = (const struct Provider*)*defcook;
+  // Some glibc versions signal LA_ACT_CONSISTENT before relocation. Defer
+  // dlopen groups to the next symbol lookup (e.g. Python's PyInit lookup).
+  // Leave the queried address itself unchanged.
+  if ((*flags & LA_SYMB_DLSYM) && page_size) BindGOT();
   // Accept lazy and eager JUMP_SLOT bindings, but never dlsym or a previous
   // auditor's substitution. glibc installs the result in either case.
   if ((*flags && *flags != (LA_SYMB_NOPLTENTER | LA_SYMB_NOPLTEXIT)) || !p ||
@@ -488,12 +529,152 @@ uintptr_t la_symbind64(Elf64_Sym* sym, unsigned int ndx, uintptr_t* refcook, uin
   }
   // Do not block the loader on another thread (or reentrant binding).
   if (atomic_flag_test_and_set_explicit(&busy, memory_order_acquire)) return src;
-  size_t start = used;
-  uintptr_t result = (rx || InitRegion()) ? GetOrCopy(p, src, size, NULL) : src;
-  if (used != start) {
-    __builtin___clear_cache(rw + start, rw + used);
-    __builtin___clear_cache(rx + start, rx + used);
-  }
+  uintptr_t result = Publish(p, src, size);
   atomic_flag_clear_explicit(&busy, memory_order_release);
   return result;
+}
+
+// Resolve ADRP; LDR Xt, [Xn, #off]; ...; BLR Xt. Skip at most four known
+// instructions that leave Xt intact. This is a placement hint, never a reason to
+// rewrite an indirect call or trust a slot without its relocation.
+static uintptr_t CallSlot(const uint32_t* call, const uint32_t* begin) {
+  unsigned reg = (*call >> 5) & 31;
+  if (reg == 31) return 0;
+  for (int i = 1; i <= 5 && call - begin > i; ++i) {
+    uint32_t w = call[-i];
+    if ((w & 0xffc0001f) == (0xf9400000 | reg)) {
+      uint32_t adrp = call[-i - 1];
+      if ((adrp & 0x9f00001f) != (0x90000000 | ((w >> 5) & 31)) || (adrp & 31) == 31) return 0;
+      int64_t pages = Signed(((adrp >> 5) & 0x7ffff) << 2 | ((adrp >> 29) & 3), 21);
+      return ((uintptr_t)(call - i - 1) & ~(uintptr_t)4095) + pages * 4096 + ((w >> 10) & 4095) * 8;
+    }
+    if ((w & 0x3fc00000) == 0x29000000) continue;  // STP without writeback.
+    if (reg >= 19 && reg <= 28 && (w >> 26 == 0x25 || (w & 0xfffffc1f) == 0xd63f0000))
+      continue;  // AAPCS64 callee-saved across BL/BLR.
+    // ADD immediate, MOV register, MOVZ, or register-offset load.
+    if ((w & 31) == reg || ((w & 0x7f000000) != 0x11000000 && (w & 0x7fe0ffe0) != 0x2a0003e0 &&
+                            (w & 0x7f800000) != 0x52800000 && (w & 0x3fe00c00) != 0x38600800))
+      break;
+  }
+  return 0;
+}
+
+// One temporary bit per RELRO slot. Bound instruction reads to a small
+// window around the first copied code region in each executable segment.
+static void MarkCalls(struct Provider* p) {
+  for (int i = 0; i < p->count; ++i) {
+    const Elf64_Phdr* h = p->phdr + i;
+    if (h->p_type != PT_LOAD || h->p_flags != (PF_R | PF_X)) continue;
+    uintptr_t lo = p->bias + h->p_vaddr, hi = lo + h->p_filesz, first = hi;
+    for (size_t j = 0; j < kSlots; ++j) {
+      const struct Entry* e = entries + j;
+      if (e->provider == (uintptr_t)p && e->original >= lo && e->original < first)
+        first = e->original;
+    }
+    uintptr_t start = first == hi ? lo : p->bias + ((first - p->bias) & ~(uintptr_t)(kRegion - 1));
+    if (start < lo) start = lo;
+    start = (start + 3) & ~(uintptr_t)3;
+    if (hi > start + kScanBytes) hi = start + kScanBytes;
+    for (uintptr_t pc = start; pc + 4 <= hi; pc += 4) {
+      const uint32_t* inst = (const uint32_t*)pc;
+      if ((*inst & 0xfffffc1f) != 0xd63f0000) continue;
+      uintptr_t slot = CallSlot(inst, (const uint32_t*)start);
+      if (slot >= p->relro && slot < p->relro_end) {
+        size_t bit = (slot - p->relro) / 8;
+        p->calls[bit / 8] |= 1u << (bit % 8);
+      }
+    }
+  }
+}
+
+static void Seal(uintptr_t page) {
+  // A successful write must never leave the application's RELRO writable.
+  if (page && mprotect((void*)page, page_size, PROT_READ)) abort();
+}
+
+static void BindSlots(const struct Provider* p, int preferred) {
+  const Elf64_Rela* rela = NULL;
+  const Elf64_Sym* syms = NULL;
+  size_t bytes = 0, skip = 0;
+  // glibc has relocated the dynamic pointers and installed the resolved
+  // values. Never resolve by name or guess based on an address in .text.
+  for (const Elf64_Dyn* d = p->dynamic; d->d_tag != DT_NULL; ++d) {
+    if (d->d_tag == DT_RELA) rela = (const Elf64_Rela*)d->d_un.d_ptr;
+    if (d->d_tag == DT_RELASZ) bytes = d->d_un.d_val;
+    if (d->d_tag == DT_RELACOUNT) skip = d->d_un.d_val;
+    if (d->d_tag == DT_SYMTAB) syms = (const Elf64_Sym*)d->d_un.d_ptr;
+  }
+  if (!rela || !syms || !bytes || !Contains(p, (uintptr_t)rela, bytes, PF_R)) return;
+  const size_t start = used;
+  uintptr_t page = 0;
+  for (size_t i = skip; i < bytes / sizeof(*rela); ++i) {
+    if (ELF64_R_TYPE(rela[i].r_info) != R_AARCH64_GLOB_DAT || rela[i].r_addend) continue;
+    uintptr_t slot = p->bias + rela[i].r_offset;
+    if (slot < p->relro || slot >= p->relro_end || (slot & 7)) continue;
+    size_t bit = (slot - p->relro) / 8;
+    if (((p->calls[bit / 8] >> (bit % 8)) & 1) != preferred) continue;
+    const Elf64_Sym* sym = syms + ELF64_R_SYM(rela[i].r_info);
+    if (!Contains(p, (uintptr_t)sym, sizeof(*sym), PF_R) || ELF64_ST_TYPE(sym->st_info) != STT_FUNC)
+      continue;
+    uintptr_t addr = __atomic_load_n((uintptr_t*)slot, __ATOMIC_RELAXED);
+    if (!addr || (addr & 3)) continue;
+    for (size_t j = 0; j < num_providers; ++j) {
+      const struct Provider* target = providers + j;
+      if (!target->dynamic || !InCode(target, addr, 4)) continue;
+      // Leave room for other DSOs. Even after the budget is spent, reuse
+      // existing copies for further references to the same function.
+      size_t size = 0;
+      if ((preferred || used - start < kGOTBudget) && used < kRegion) {
+        struct Frame frame;
+        if (!FindFrame(target, addr, &frame)) break;
+        size = frame.fde[3];
+        if (p == target && p->bias + sym->st_value == addr && sym->st_size != size) break;
+      }
+      uintptr_t copy = Publish(target, addr, size);
+      if (copy == addr) break;
+      uintptr_t next = slot & -page_size;
+      if (page != next) {
+        Seal(page);
+        page = 0;
+        if (mprotect((void*)next, page_size, PROT_READ | PROT_WRITE)) break;
+        page = next;
+      }
+      __atomic_store_n((uintptr_t*)slot, copy, __ATOMIC_RELEASE);
+      break;
+    }
+  }
+  Seal(page);
+}
+
+// Process each selected object at most once. Handle the slots
+// seen in indirect calls first, then spend a bounded budget on other imports.
+static void BindGOT(void) {
+  static size_t done;
+  if (done == num_providers || getpid() != owner ||
+      atomic_flag_test_and_set_explicit(&busy, memory_order_acquire))
+    return;
+  size_t end = num_providers;
+  for (size_t i = done; i < end; ++i) {
+    struct Provider* p = providers + i;
+    p->relro_end &= -page_size;
+    if (!p->dynamic || !p->relro || p->relro_end <= p->relro || (p->relro & 7) ||
+        Available(p, p->relro, PF_R | PF_W | PF_X) ||
+        !Contains(p, p->relro, p->relro_end - p->relro, PF_R | PF_W))
+      continue;
+    size_t bytes = (p->relro_end - p->relro + 63) / 64;
+    unsigned char* bits =
+        mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (bits == MAP_FAILED) continue;
+    p->calls = bits;
+    MarkCalls(p);
+    BindSlots(p, 1);
+  }
+  for (; done < end; ++done) {
+    struct Provider* p = providers + done;
+    if (!p->calls) continue;
+    BindSlots(p, 0);
+    munmap(p->calls, (p->relro_end - p->relro + 63) / 64);
+    p->calls = NULL;
+  }
+  atomic_flag_clear_explicit(&busy, memory_order_release);
 }
