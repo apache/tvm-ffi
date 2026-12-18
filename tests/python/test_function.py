@@ -363,6 +363,39 @@ def test_function_with_opaque_ptr_handler() -> None:
         del handlers[ForeignEvent]
 
 
+def test_function_with_ctypes_pointer() -> None:
+    """Typed ctypes._Pointer values convert directly to kTVMFFIOpaquePtr."""
+    fecho = tvm_ffi.get_global_func("testing.echo")
+
+    buf = (ctypes.c_int32 * 4)(1, 2, 3, 4)
+    ptr = ctypes.cast(buf, ctypes.POINTER(ctypes.c_int32))
+    result = fecho(ptr)
+    assert isinstance(result, ctypes.c_void_p)
+    assert result.value == ctypes.addressof(buf)
+    tvm_ffi.core.TypeSchema.from_annotation(ctypes.c_void_p).check_value(ptr)
+
+    null_ptr = ctypes.POINTER(ctypes.c_float)()
+    null_result = fecho(null_ptr)
+    assert isinstance(null_result, ctypes.c_void_p)
+    assert null_result.value is None
+    tvm_ffi.core.TypeSchema.from_annotation(ctypes.c_void_p).check_value(null_ptr)
+
+    converted = tvm_ffi.convert(ptr)
+    assert isinstance(converted, ctypes.c_void_p)
+    assert converted.value == ctypes.addressof(buf)
+
+    # Explicit __tvm_ffi_opaque_ptr__ protocol still takes precedence on subclasses.
+    class CustomPtr(ctypes._Pointer):  # type: ignore[misc]
+        _type_ = ctypes.c_int32
+
+        def __tvm_ffi_opaque_ptr__(self) -> int:
+            return 0xBEEF
+
+    custom_res = fecho(CustomPtr())
+    assert isinstance(custom_res, ctypes.c_void_p)
+    assert custom_res.value == 0xBEEF
+
+
 def test_function_with_dlpack_data_type_protocol() -> None:
     class DLPackDataTypeProtocol:
         def __init__(self, dlpack_data_type: tuple[int, int, int]) -> None:

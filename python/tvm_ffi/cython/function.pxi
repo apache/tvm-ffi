@@ -559,6 +559,16 @@ cdef int TVMFFIPyArgSetterCtypesVoidPtr_(
     return 0
 
 
+cdef int TVMFFIPyArgSetterCtypesPointer_(
+    TVMFFIPyArgSetter* handle, TVMFFIPyCallContext* ctx,
+    PyObject* py_arg, TVMFFIAny* out
+) except -1:
+    """Setter for ctypes._Pointer (e.g., ctypes.POINTER(T))"""
+    out.type_index = kTVMFFIOpaquePtr
+    out.v_ptr = c_handle(ctypes.cast(<object>py_arg, ctypes.c_void_p))
+    return 0
+
+
 cdef int TVMFFIPyArgSetterFFIOpaquePtrCompatible_(
     TVMFFIPyArgSetter* handle, TVMFFIPyCallContext* ctx,
     PyObject* py_arg, TVMFFIAny* out
@@ -926,6 +936,9 @@ cdef public int TVMFFICyArgSetterFactory(PyObject* value, TVMFFIPyArgSetter* out
         return 0
     if _lookup_opaque_ptr_handler(arg_class) is not None:
         out.func = TVMFFIPyArgSetterOpaquePtrHandler_
+        return 0
+    if isinstance(arg, ctypes._Pointer):
+        out.func = TVMFFIPyArgSetterCtypesPointer_
         return 0
     if callable(arg):
         out.func = TVMFFIPyArgSetterCallable_
