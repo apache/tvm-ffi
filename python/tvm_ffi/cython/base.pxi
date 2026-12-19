@@ -18,6 +18,7 @@ import ctypes
 from libc.stdint cimport int32_t, int64_t, uint64_t, uint32_t, uint8_t, int16_t, uintptr_t
 from libc.string cimport memcpy
 from libcpp.vector cimport vector
+from cpython.buffer cimport PyBUF_SIMPLE, PyBuffer_Release, PyObject_GetBuffer, Py_buffer
 from cpython.bytes cimport PyBytes_AsStringAndSize, PyBytes_FromStringAndSize, PyBytes_AsString
 from cpython cimport Py_INCREF, Py_DECREF, Py_REFCNT
 from cpython cimport PyErr_CheckSignals, PyGILState_Ensure, PyGILState_Release, PyObject
