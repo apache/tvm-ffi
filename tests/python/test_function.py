@@ -512,6 +512,48 @@ def test_function_with_ctypes_byref_and_scalars() -> None:
     assert fecho(ch) is ch
 
 
+def test_function_with_high_bit_opaque_ptr() -> None:
+    """Opaque pointer and stream setters accept unsigned 64-bit addresses >= 2**63."""
+    if ctypes.sizeof(ctypes.c_void_p) < 8:
+        pytest.skip("requires 64-bit pointers")
+
+    fecho = tvm_ffi.get_global_func("testing.echo")
+    high_addrs = (0x8000_0000_0000_1234, 0xFFFF_FFFF_FFFF_FF00)
+
+    class ProtocolPtr:
+        def __init__(self, addr: int) -> None:
+            self.addr = addr
+
+        def __tvm_ffi_opaque_ptr__(self) -> int:
+            return self.addr
+
+    class StreamPtr:
+        def __init__(self, addr: int) -> None:
+            self.addr = addr
+
+        def __cuda_stream__(self) -> tuple[int, int]:
+            return (0, self.addr)
+
+    class RegisteredPtr:
+        def __init__(self, addr: int) -> None:
+            self.addr = addr
+
+    handlers = tvm_ffi.core._OPAQUE_PTR_HANDLERS
+    handlers[RegisteredPtr] = lambda value: value.addr
+    try:
+        for addr in high_addrs:
+            for obj in (ProtocolPtr(addr), StreamPtr(addr), RegisteredPtr(addr)):
+                out = fecho(obj)
+                assert isinstance(out, ctypes.c_void_p)
+                assert out.value == addr
+        with pytest.raises(OverflowError):
+            fecho(ProtocolPtr(-1))
+        with pytest.raises(OverflowError):
+            fecho(RegisteredPtr(-1))
+    finally:
+        del handlers[RegisteredPtr]
+
+
 def test_function_with_dlpack_data_type_protocol() -> None:
     class DLPackDataTypeProtocol:
         def __init__(self, dlpack_data_type: tuple[int, int, int]) -> None:
