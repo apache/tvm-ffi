@@ -385,7 +385,7 @@ def test_function_with_ctypes_pointer() -> None:
     assert converted.value == ctypes.addressof(buf)
 
     # Explicit __tvm_ffi_opaque_ptr__ protocol still takes precedence on subclasses.
-    class CustomPtr(ctypes._Pointer):  # type: ignore[misc]
+    class CustomPtr(ctypes._Pointer):
         _type_ = ctypes.c_int32
 
         def __tvm_ffi_opaque_ptr__(self) -> int:
