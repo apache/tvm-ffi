@@ -574,6 +574,41 @@ cdef int TVMFFIPyArgSetterPyNativeObjectGeneral_(
     return 0
 
 
+_CTYPES_CARG_TYPE = type(ctypes.byref(ctypes.c_int8(0)))
+_CTYPES_BOOL_TYPES = (ctypes.c_bool,)
+_CTYPES_INT_TYPES = tuple(
+    {
+        ctypes.c_byte,
+        ctypes.c_ubyte,
+        ctypes.c_short,
+        ctypes.c_ushort,
+        ctypes.c_int,
+        ctypes.c_uint,
+        ctypes.c_long,
+        ctypes.c_ulong,
+        ctypes.c_longlong,
+        ctypes.c_ulonglong,
+        ctypes.c_int8,
+        ctypes.c_uint8,
+        ctypes.c_int16,
+        ctypes.c_uint16,
+        ctypes.c_int32,
+        ctypes.c_uint32,
+        ctypes.c_int64,
+        ctypes.c_uint64,
+        ctypes.c_size_t,
+        ctypes.c_ssize_t,
+    }
+)
+_CTYPES_FLOAT_TYPES = tuple(
+    {
+        ctypes.c_float,
+        ctypes.c_double,
+        ctypes.c_longdouble,
+    }
+)
+
+
 cdef int TVMFFIPyArgSetterCtypesVoidPtr_(
     TVMFFIPyArgSetter* handle, TVMFFIPyCallContext* ctx,
     PyObject* py_arg, TVMFFIAny* out
@@ -588,9 +623,38 @@ cdef int TVMFFIPyArgSetterCtypesPointer_(
     TVMFFIPyArgSetter* handle, TVMFFIPyCallContext* ctx,
     PyObject* py_arg, TVMFFIAny* out
 ) except -1:
-    """Setter for ctypes._Pointer (e.g., ctypes.POINTER(T))"""
+    """Setter for ctypes._Pointer (e.g., ctypes.POINTER(T)) and ctypes.byref(...)"""
     out.type_index = kTVMFFIOpaquePtr
     out.v_ptr = c_handle(ctypes.cast(<object>py_arg, ctypes.c_void_p))
+    return 0
+
+
+cdef int TVMFFIPyArgSetterCtypesBool_(
+    TVMFFIPyArgSetter* handle, TVMFFIPyCallContext* ctx,
+    PyObject* py_arg, TVMFFIAny* out
+) except -1:
+    """Setter for ctypes.c_bool"""
+    out.type_index = kTVMFFIBool
+    out.v_int64 = 1 if (<object>py_arg).value else 0
+    return 0
+
+
+cdef int TVMFFIPyArgSetterCtypesInt_(
+    TVMFFIPyArgSetter* handle, TVMFFIPyCallContext* ctx,
+    PyObject* py_arg, TVMFFIAny* out
+) except -1:
+    """Setter for ctypes integer scalars (delegating BigInt overflow via TVMFFIPyArgSetterInt_)"""
+    cdef object val = (<object>py_arg).value
+    return TVMFFIPyArgSetterInt_(handle, ctx, <PyObject*>val, out)
+
+
+cdef int TVMFFIPyArgSetterCtypesFloat_(
+    TVMFFIPyArgSetter* handle, TVMFFIPyCallContext* ctx,
+    PyObject* py_arg, TVMFFIAny* out
+) except -1:
+    """Setter for ctypes floating-point scalars"""
+    out.type_index = kTVMFFIFloat
+    out.v_float64 = <double>(<object>py_arg).value
     return 0
 
 
@@ -965,7 +1029,7 @@ cdef public int TVMFFICyArgSetterFactory(PyObject* value, TVMFFIPyArgSetter* out
     if _lookup_opaque_ptr_handler(arg_class) is not None:
         out.func = TVMFFIPyArgSetterOpaquePtrHandler_
         return 0
-    if isinstance(arg, ctypes._Pointer):
+    if isinstance(arg, (ctypes._Pointer, _CTYPES_CARG_TYPE)):
         out.func = TVMFFIPyArgSetterCtypesPointer_
         return 0
     if callable(arg):
@@ -994,6 +1058,15 @@ cdef public int TVMFFICyArgSetterFactory(PyObject* value, TVMFFIPyArgSetter* out
         return 0
     if hasattr(arg_class, "__tvm_ffi_value__"):
         out.func = TVMFFIPyArgSetterFFIValueProtocol_
+        return 0
+    if isinstance(arg, _CTYPES_BOOL_TYPES):
+        out.func = TVMFFIPyArgSetterCtypesBool_
+        return 0
+    if isinstance(arg, _CTYPES_INT_TYPES):
+        out.func = TVMFFIPyArgSetterCtypesInt_
+        return 0
+    if isinstance(arg, _CTYPES_FLOAT_TYPES):
+        out.func = TVMFFIPyArgSetterCtypesFloat_
         return 0
     if isinstance(arg, Exception):
         out.func = TVMFFIPyArgSetterException_

@@ -152,11 +152,22 @@ cdef CAny _tc_convert_int(_TypeConverter _conv, object value, bint* changed):
     if hasattr(type(value), "__tvm_ffi_int__"):
         changed[0] = True
         return CAnyChecked(value, "int", value)
+    if isinstance(value, _CTYPES_INT_TYPES):
+        ivalue = int(value.value)
+        if not (_INT64_MIN <= ivalue <= _INT64_MAX):
+            raise _ConvertError(
+                f"integer {ivalue} out of int64 range [{_INT64_MIN}, {_INT64_MAX}]"
+            )
+        changed[0] = True
+        return CAny(ivalue)
+    if isinstance(value, _CTYPES_BOOL_TYPES):
+        changed[0] = True
+        return CAny(int(bool(value.value)))
     raise _ConvertError(f"expected int, got {_tc_describe_value_type(value)}")
 
 
 cdef CAny _tc_convert_float(_TypeConverter _conv, object value, bint* changed):
-    """float accepts: float, int, bool, Real, __tvm_ffi_float__ protocol."""
+    """float accepts: float, int, bool, Real, ctypes scalars, __tvm_ffi_float__ protocol."""
     cdef object fvalue
     if isinstance(value, float):
         return CAny(value)
@@ -173,11 +184,16 @@ cdef CAny _tc_convert_float(_TypeConverter _conv, object value, bint* changed):
     if hasattr(type(value), "__tvm_ffi_float__"):
         changed[0] = True
         return CAnyChecked(value, "float", value)
+    if isinstance(value, _CTYPES_FLOAT_TYPES) or isinstance(value, _CTYPES_INT_TYPES) or isinstance(
+        value, _CTYPES_BOOL_TYPES
+    ):
+        changed[0] = True
+        return CAny(float(value.value))
     raise _ConvertError(f"expected float, got {_tc_describe_value_type(value)}")
 
 
 cdef CAny _tc_convert_bool(_TypeConverter _conv, object value, bint* changed):
-    """bool accepts: bool, int, Integral."""
+    """bool accepts: bool, int, Integral, ctypes.c_bool."""
     cdef object bvalue
     if isinstance(value, bool):
         return CAny(value)
@@ -188,6 +204,9 @@ cdef CAny _tc_convert_bool(_TypeConverter _conv, object value, bint* changed):
             raise _ConvertError(f"bool() failed for {type(value).__qualname__}: {err}") from None
         changed[0] = True
         return CAny(bvalue)
+    if isinstance(value, _CTYPES_BOOL_TYPES):
+        changed[0] = True
+        return CAny(bool(value.value))
     raise _ConvertError(f"expected bool, got {_tc_describe_value_type(value)}")
 
 
@@ -283,7 +302,7 @@ cdef CAny _tc_convert_opaque_ptr(_TypeConverter _conv, object value, bint* chang
     ):
         changed[0] = True
         return CAnyChecked(value, "ctypes.c_void_p", value)
-    if isinstance(value, ctypes._Pointer):
+    if isinstance(value, (ctypes._Pointer, _CTYPES_CARG_TYPE)):
         changed[0] = True
         return CAny(ctypes.cast(value, ctypes.c_void_p))
     raise _ConvertError(f"expected ctypes.c_void_p, got {_tc_describe_value_type(value)}")

@@ -443,6 +443,75 @@ def test_function_with_memoryview() -> None:
         bytes_schema.check_value(released)
 
 
+def test_function_with_ctypes_byref_and_scalars() -> None:
+    """ctypes.byref and ctypes primitive scalars convert to native FFI values."""
+    fecho = tvm_ffi.get_global_func("testing.echo")
+
+    # ctypes.byref (with and without offset) -> opaque pointer.
+    buf = (ctypes.c_int32 * 4)(10, 20, 30, 40)
+    ref = ctypes.byref(buf)
+    ref_off = ctypes.byref(buf, 8)
+    out_ref = fecho(ref)
+    out_off = fecho(ref_off)
+    assert isinstance(out_ref, ctypes.c_void_p) and out_ref.value == ctypes.addressof(buf)
+    assert isinstance(out_off, ctypes.c_void_p) and out_off.value == ctypes.addressof(buf) + 8
+    ptr_schema = tvm_ffi.core.TypeSchema.from_annotation(ctypes.c_void_p)
+    ptr_schema.check_value(ref)
+    ptr_schema.check_value(ref_off)
+    converted_ref = tvm_ffi.convert(ref)
+    assert isinstance(converted_ref, ctypes.c_void_p)
+    assert converted_ref.value == ctypes.addressof(buf)
+
+    # ctypes.c_bool -> bool.
+    for flag in (True, False):
+        cflag = ctypes.c_bool(flag)
+        out = fecho(cflag)
+        assert type(out) is bool and out is flag
+        tvm_ffi.core.TypeSchema.from_annotation(bool).check_value(cflag)
+        assert tvm_ffi.convert(cflag) is flag
+
+    # ctypes integer scalars -> int (including uint64 > INT64_MAX via BigInt).
+    int_schema = tvm_ffi.core.TypeSchema.from_annotation(int)
+    for cval, expected in (
+        (ctypes.c_int8(-7), -7),
+        (ctypes.c_uint8(200), 200),
+        (ctypes.c_int32(-123456), -123456),
+        (ctypes.c_uint32(3_000_000_000), 3_000_000_000),
+        (ctypes.c_int64(-(2**62)), -(2**62)),
+        (ctypes.c_size_t(4096), 4096),
+        (ctypes.c_ssize_t(-4096), -4096),
+    ):
+        out = fecho(cval)
+        assert type(out) is int and out == expected
+        int_schema.check_value(cval)
+        assert tvm_ffi.convert(cval) == expected
+
+    big_u64 = ctypes.c_uint64(2**63 + 7)
+    out_big = fecho(big_u64)
+    assert type(out_big) is int and out_big == 2**63 + 7
+    assert tvm_ffi.convert(big_u64) == 2**63 + 7
+
+    # ctypes floating-point scalars -> float.
+    float_schema = tvm_ffi.core.TypeSchema.from_annotation(float)
+    for cfloat, expected_f in (
+        (ctypes.c_float(1.5), 1.5),
+        (ctypes.c_double(-3.25), -3.25),
+    ):
+        out_f = fecho(cfloat)
+        assert type(out_f) is float and out_f == expected_f
+        float_schema.check_value(cfloat)
+        assert tvm_ffi.convert(cfloat) == expected_f
+
+    # Non-scalar ctypes types (c_char, Structure) stay opaque Python objects.
+    class Point(ctypes.Structure):
+        _fields_ = (("x", ctypes.c_int32), ("y", ctypes.c_int32))
+
+    pt = Point(1, 2)
+    assert fecho(pt) is pt
+    ch = ctypes.c_char(b"a")
+    assert fecho(ch) is ch
+
+
 def test_function_with_dlpack_data_type_protocol() -> None:
     class DLPackDataTypeProtocol:
         def __init__(self, dlpack_data_type: tuple[int, int, int]) -> None:
