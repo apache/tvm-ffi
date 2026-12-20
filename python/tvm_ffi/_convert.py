@@ -129,6 +129,10 @@ def convert(value: Any) -> Any:  # noqa: PLR0911,PLR0912
         return value
     elif hasattr(value, "__tvm_ffi_opaque_ptr__"):
         return value
+    elif type(value) in core._OPAQUE_PTR_HANDLERS:
+        return value
+    elif isinstance(value, ctypes._Pointer):
+        return ctypes.cast(value, ctypes.c_void_p)
     elif hasattr(value, "__dlpack_device__"):
         return value
     elif hasattr(value, "__tvm_ffi_int__"):
