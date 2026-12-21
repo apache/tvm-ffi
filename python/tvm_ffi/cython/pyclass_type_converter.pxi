@@ -268,7 +268,7 @@ cdef CAny _tc_convert_dtype(_TypeConverter _conv, object value, bint* changed):
 
 
 cdef CAny _tc_convert_opaque_ptr(_TypeConverter _conv, object value, bint* changed):
-    """ctypes.c_void_p accepts ctypes.c_void_p, None and opaque pointer protocols."""
+    """ctypes.c_void_p accepts ctypes.c_void_p, ctypes._Pointer, None and opaque pointer protocols."""
     cdef object vtype = type(value)
     if isinstance(value, ctypes.c_void_p):
         return CAny(value)
@@ -283,6 +283,9 @@ cdef CAny _tc_convert_opaque_ptr(_TypeConverter _conv, object value, bint* chang
     ):
         changed[0] = True
         return CAnyChecked(value, "ctypes.c_void_p", value)
+    if isinstance(value, ctypes._Pointer):
+        changed[0] = True
+        return CAny(ctypes.cast(value, ctypes.c_void_p))
     raise _ConvertError(f"expected ctypes.c_void_p, got {_tc_describe_value_type(value)}")
 
 
