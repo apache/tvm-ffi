@@ -103,6 +103,13 @@ def convert(value: Any) -> Any:  # noqa: PLR0911,PLR0912
         return core.String(value)
     elif isinstance(value, (bytes, bytearray)):
         return core.Bytes(value)
+    elif (
+        isinstance(value, memoryview)
+        and value.c_contiguous
+        and value.ndim == 1
+        and value.itemsize == 1
+    ):
+        return core.Bytes(bytes(value))
     elif isinstance(value, core.ObjectConvertible):
         return value.asobject()
     elif callable(value):

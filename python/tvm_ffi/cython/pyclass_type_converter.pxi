@@ -202,7 +202,7 @@ cdef CAny _tc_convert_str(_TypeConverter _conv, object value, bint* changed):
 
 
 cdef CAny _tc_convert_bytes(_TypeConverter _conv, object value, bint* changed):
-    """bytes accepts: bytes, bytearray.  Short bytes use SmallBytes (inline in Any)."""
+    """bytes accepts: bytes, bytearray, 1D C-contiguous byte memoryview."""
     if isinstance(value, Bytes):
         return CAny(value)
     if isinstance(value, bytes):
@@ -211,6 +211,15 @@ cdef CAny _tc_convert_bytes(_TypeConverter _conv, object value, bint* changed):
     if isinstance(value, bytearray):
         changed[0] = True
         return CAny(bytes(value))
+    if isinstance(value, memoryview):
+        try:
+            ok = value.c_contiguous and value.ndim == 1 and value.itemsize == 1
+        except ValueError as err:
+            raise _ConvertError(f"expected bytes, got released memoryview: {err}") from None
+        if ok:
+            changed[0] = True
+            return CAny(value)
+        raise _ConvertError("expected 1D C-contiguous byte memoryview")
     raise _ConvertError(f"expected bytes, got {_tc_describe_value_type(value)}")
 
 

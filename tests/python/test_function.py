@@ -396,6 +396,53 @@ def test_function_with_ctypes_pointer() -> None:
     assert custom_res.value == 0xBEEF
 
 
+def test_function_with_memoryview() -> None:
+    """1D C-contiguous byte memoryview converts directly to FFI bytes without intermediate copy."""
+    fecho = tvm_ffi.get_global_func("testing.echo")
+    bytes_schema = tvm_ffi.core.TypeSchema.from_annotation(bytes)
+
+    # Empty, small (<= 7 bytes, SmallBytes), large (> 7 bytes, Bytes), and sliced bytearray views.
+    raw_buf = bytearray(b"prefix-0123456789abcdef-suffix")
+    for mv, expected in (
+        (memoryview(b""), b""),
+        (memoryview(b"abc"), b"abc"),
+        (memoryview(b"0123456789abcdef"), b"0123456789abcdef"),
+        (memoryview(raw_buf)[7:23], b"0123456789abcdef"),
+    ):
+        out = fecho(mv)
+        assert isinstance(out, bytes)
+        assert out == expected
+        bytes_schema.check_value(mv)
+        converted = tvm_ffi.convert(mv)
+        assert isinstance(converted, tvm_ffi.core.Bytes)
+        assert converted == expected
+
+    # Non-contiguous, multi-dimensional, or multi-byte memoryviews stay opaque in untyped calls
+    # and are rejected by TypeSchema(bytes).
+    strided = memoryview(b"0123456789")[::2]
+    assert fecho(strided) is strided
+    with pytest.raises(TypeError):
+        bytes_schema.check_value(strided)
+
+    typed_i32 = memoryview(bytearray(16)).cast("I")
+    assert fecho(typed_i32) is typed_i32
+    with pytest.raises(TypeError):
+        bytes_schema.check_value(typed_i32)
+
+    nd_view = memoryview(bytearray(16)).cast("B", (4, 4))
+    assert fecho(nd_view) is nd_view
+    with pytest.raises(TypeError):
+        bytes_schema.check_value(nd_view)
+
+    # Released memoryview raises ValueError on FFI call and TypeError on schema check.
+    released = memoryview(bytearray(8))
+    released.release()
+    with pytest.raises(ValueError, match="released memoryview"):
+        fecho(released)
+    with pytest.raises(TypeError):
+        bytes_schema.check_value(released)
+
+
 def test_function_with_dlpack_data_type_protocol() -> None:
     class DLPackDataTypeProtocol:
         def __init__(self, dlpack_data_type: tuple[int, int, int]) -> None:

@@ -519,6 +519,31 @@ cdef int TVMFFIPyArgSetterBytes_(
     return 0
 
 
+cdef int TVMFFIPyArgSetterMemoryView_(
+    TVMFFIPyArgSetter* handle, TVMFFIPyCallContext* ctx,
+    PyObject* py_arg, TVMFFIAny* out
+) except -1:
+    """Setter for 1D C-contiguous byte memoryview (zero intermediate bytes copy)."""
+    cdef object arg = <object>py_arg
+    cdef Py_buffer view
+    cdef TVMFFIByteArray cdata
+
+    if not (arg.c_contiguous and arg.ndim == 1 and arg.itemsize == 1):
+        return TVMFFIPyArgSetterFallback_(handle, ctx, py_arg, out)
+
+    if PyObject_GetBuffer(arg, &view, PyBUF_SIMPLE) != 0:
+        return -1
+    try:
+        cdata.data = <const char*>view.buf
+        cdata.size = view.len
+        CHECK_CALL(TVMFFIBytesFromByteArray(&cdata, out))
+        if out.type_index >= kTVMFFIStaticObjectBegin:
+            TVMFFIPyPushTempFFIObject(ctx, out.v_ptr)
+    finally:
+        PyBuffer_Release(&view)
+    return 0
+
+
 cdef int TVMFFIPyArgSetterPyNativeObjectBytes_(
     TVMFFIPyArgSetter* handle, TVMFFIPyCallContext* ctx,
     PyObject* py_arg, TVMFFIAny* out
@@ -918,6 +943,9 @@ cdef public int TVMFFICyArgSetterFactory(PyObject* value, TVMFFIPyArgSetter* out
         return 0
     if isinstance(arg, (bytes, bytearray)):
         out.func = TVMFFIPyArgSetterBytes_
+        return 0
+    if isinstance(arg, memoryview):
+        out.func = TVMFFIPyArgSetterMemoryView_
         return 0
     if isinstance(arg, tuple):
         out.func = TVMFFIPyArgSetterTuple_
