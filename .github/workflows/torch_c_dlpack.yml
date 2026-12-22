@@ -116,7 +116,7 @@ jobs:
         with:
           name: pypi-wheels-macos-${{ matrix.arch }}-${{ matrix.python-version }}
           path: ./tvm-ffi/addons/torch_c_dlpack_ext/wheelhouse/*.whl
-  build_source:
+  build_source_and_universal_wheel:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -129,17 +129,37 @@ jobs:
         with:
           python-version: "3.12"
           activate-environment: true
-      - name: build source
+      - name: build source and universal wheel
         run: |
           uv pip install build
           cd ./tvm-ffi/addons/torch_c_dlpack_ext
-          python -m build -s
+          # The wheel is built from the sdist without torch, so no library is compiled
+          # and it is tagged py3-none-any. Installers pick it where no wheel above
+          # matches, e.g. free-threaded Python, and torch >= 2.10 needs no library.
+          python -m build
+          ls dist/*.tar.gz dist/*-py3-none-any.whl
+          if unzip -Z1 dist/*-py3-none-any.whl | grep -E '\.(so|dll|dylib)$'; then
+            echo "the universal wheel must not contain a compiled library"
+            exit 1
+          fi
+      - name: test universal wheel on free-threaded python
+        run: |
+          uv venv ./venv-universal --python 3.14t
+          python=./venv-universal/bin/python
+          uv pip install --python $python torch --index-url https://download.pytorch.org/whl/cpu
+          uv pip install --python $python pytest pytest-xdist apache-tvm-ffi \
+            ./tvm-ffi/addons/torch_c_dlpack_ext/dist/*-py3-none-any.whl
+          $python -m pytest -W error::RuntimeWarning -v ./tvm-ffi/addons/torch_c_dlpack_ext/tests
       - uses: actions/upload-artifact@v4
         with:
           name: pypi-source
           path: ./tvm-ffi/addons/torch_c_dlpack_ext/dist/*tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pypi-wheels-universal
+          path: ./tvm-ffi/addons/torch_c_dlpack_ext/dist/*-py3-none-any.whl
   upload_pypi:
-    needs: [build_wheels_linux, build_wheels_windows, build_wheels_macos, build_source]
+    needs: [build_wheels_linux, build_wheels_windows, build_wheels_macos, build_source_and_universal_wheel]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
