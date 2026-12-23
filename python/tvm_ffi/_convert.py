@@ -37,6 +37,41 @@ except ImportError:
     pass
 
 
+_CTYPES_CARG_TYPE = type(ctypes.byref(ctypes.c_int8(0)))
+_CTYPES_BOOL_TYPES = (ctypes.c_bool,)
+_CTYPES_INT_TYPES = tuple(
+    {
+        ctypes.c_byte,
+        ctypes.c_ubyte,
+        ctypes.c_short,
+        ctypes.c_ushort,
+        ctypes.c_int,
+        ctypes.c_uint,
+        ctypes.c_long,
+        ctypes.c_ulong,
+        ctypes.c_longlong,
+        ctypes.c_ulonglong,
+        ctypes.c_int8,
+        ctypes.c_uint8,
+        ctypes.c_int16,
+        ctypes.c_uint16,
+        ctypes.c_int32,
+        ctypes.c_uint32,
+        ctypes.c_int64,
+        ctypes.c_uint64,
+        ctypes.c_size_t,
+        ctypes.c_ssize_t,
+    }
+)
+_CTYPES_FLOAT_TYPES = tuple(
+    {
+        ctypes.c_float,
+        ctypes.c_double,
+        ctypes.c_longdouble,
+    }
+)
+
+
 def convert(value: Any) -> Any:  # noqa: PLR0911,PLR0912
     """Convert a Python object into TVM FFI values.
 
@@ -138,7 +173,7 @@ def convert(value: Any) -> Any:  # noqa: PLR0911,PLR0912
         return value
     elif type(value) in core._OPAQUE_PTR_HANDLERS:
         return value
-    elif isinstance(value, ctypes._Pointer):
+    elif isinstance(value, (ctypes._Pointer, _CTYPES_CARG_TYPE)):
         return ctypes.cast(value, ctypes.c_void_p)
     elif hasattr(value, "__dlpack_device__"):
         return value
@@ -146,6 +181,12 @@ def convert(value: Any) -> Any:  # noqa: PLR0911,PLR0912
         return value
     elif hasattr(value, "__tvm_ffi_float__"):
         return value
+    elif isinstance(value, _CTYPES_BOOL_TYPES):
+        return bool(value.value)
+    elif isinstance(value, _CTYPES_INT_TYPES):
+        return int(value.value)
+    elif isinstance(value, _CTYPES_FLOAT_TYPES):
+        return float(value.value)
     else:
         # in this case, it is an opaque python object
         return core._convert_to_opaque_object(value)
