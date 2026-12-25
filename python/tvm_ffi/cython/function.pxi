@@ -284,7 +284,7 @@ cdef int TVMFFIPyArgSetterTorchFallback_(
     """Current setter for torch.Tensor, go through python and not as fast as c exporter"""
     # TODO(tqchen): remove this once torch always support fast DLPack importer
     cdef object arg = <object>py_arg
-    cdef long long temp_ptr
+    cdef unsigned long long temp_ptr
     is_cuda = arg.is_cuda
     arg = from_dlpack(torch.utils.dlpack.to_dlpack(arg))
     out.type_index = kTVMFFITensor
@@ -310,7 +310,7 @@ cdef int TVMFFIPyArgSetterDLPack_(
     """Setter for __dlpack__ mechanism through python, not as fast as c exporter"""
     cdef TVMFFIObjectHandle temp_chandle
     cdef object arg = <object>py_arg
-    cdef long long temp_ptr
+    cdef unsigned long long temp_ptr
     _from_dlpack_universal(arg, 0, 0, &temp_chandle)
     out.type_index = kTVMFFITensor
     out.v_ptr = temp_chandle
@@ -394,9 +394,9 @@ cdef int TVMFFIPyArgSetterCUDAStreamProtocol_(
     cdef object arg = <object>py_arg
     # cuda stream is a subclass of str, so this check occur before str
     cdef tuple cu_stream_tuple = arg.__cuda_stream__()
-    cdef long long long_ptr = <long long>cu_stream_tuple[1]
+    cdef unsigned long long ulong_ptr = <unsigned long long>cu_stream_tuple[1]
     out.type_index = kTVMFFIOpaquePtr
-    out.v_ptr = <void*>long_ptr
+    out.v_ptr = <void*>ulong_ptr
     return 0
 
 
@@ -407,9 +407,9 @@ cdef int TVMFFIPyArgSetterCUDADriverStreamFallback_(
     """Setter for cuda.bindings.driver.CUstream as a fallback without __cuda_stream__ protocol"""
     cdef object arg = <object>py_arg
     # call driver stream
-    cdef long long long_ptr = int(arg)
+    cdef unsigned long long ulong_ptr = <unsigned long long>int(arg)
     out.type_index = kTVMFFIOpaquePtr
-    out.v_ptr = <void*>long_ptr
+    out.v_ptr = <void*>ulong_ptr
     return 0
 
 
@@ -664,9 +664,9 @@ cdef int TVMFFIPyArgSetterFFIOpaquePtrCompatible_(
 ) except -1:
     """Setter for objects that implement the `__tvm_ffi_opaque_ptr__` protocol."""
     cdef object arg = <object>py_arg
-    cdef long long long_ptr = <long long>arg.__tvm_ffi_opaque_ptr__()
+    cdef unsigned long long ulong_ptr = <unsigned long long>arg.__tvm_ffi_opaque_ptr__()
     out.type_index = kTVMFFIOpaquePtr
-    out.v_ptr = <void*>long_ptr
+    out.v_ptr = <void*>ulong_ptr
     return 0
 
 
@@ -690,9 +690,9 @@ cdef int TVMFFIPyArgSetterOpaquePtrHandler_(
     """Use the exact-class handler installed during application setup."""
     cdef object arg = <object>py_arg
     cdef object func = _OPAQUE_PTR_HANDLERS[type(arg)]
-    cdef long long long_ptr = <long long>func(arg)
+    cdef unsigned long long ulong_ptr = <unsigned long long>func(arg)
     out.type_index = kTVMFFIOpaquePtr
-    out.v_ptr = <void*>long_ptr
+    out.v_ptr = <void*>ulong_ptr
     return 0
 
 
