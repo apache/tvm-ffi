@@ -165,7 +165,7 @@ Build Python Wheels
 -------------------
 
 CI builds wheels using `cibuildwheel <https://cibuildwheel.pypa.io/>`__
-on Linux (x86_64, aarch64), Windows (AMD64), and macOS (arm64).
+on Linux (x86_64, aarch64, riscv64), Windows (AMD64), and macOS (arm64).
 The wheel configuration lives in the ``[tool.cibuildwheel]`` section of
 ``pyproject.toml``.
 
