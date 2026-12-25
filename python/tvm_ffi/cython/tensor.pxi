@@ -391,37 +391,33 @@ cdef class Tensor(CObject):
             Framework-specific stream/context object.
         max_version
             Upper bound on the supported DLPack version of the
-            consumer. When ``None``, use the built-in protocol version.
+            consumer. Exports a legacy capsule for ``None`` or ``0.x``
+            and a versioned capsule for supported major versions.
         dl_device
-            Override the device reported by :py:meth:`__dlpack_device__`.
+            Requested DLPack device tuple. Values other than ``None``
+            or :py:meth:`__dlpack_device__` raise :class:`BufferError`.
         copy
-            If ``True``, produce a copy rather than exporting in-place.
+            Whether to copy on export. Passing ``True`` raises
+            :class:`BufferError`.
 
         Raises
         ------
         BufferError
             If the requested behavior cannot be satisfied.
         """  # noqa: E501
-        if max_version is None:
-            # Keep and use the DLPack 0.X implementation
-            # Note: from March 2025 onwards (but ideally as late as
-            # possible), it's okay to raise BufferError here
+        if dl_device is not None:
+            tensor_device = self.__dlpack_device__()
+            if dl_device != tensor_device:
+                raise BufferError(
+                    f"dl_device {dl_device} does not match {tensor_device}"
+                )
+        if copy is not None and copy:
+            raise BufferError("copy not yet supported")
+        if max_version is None or max_version[0] < 1:
             return self._to_dlpack()
-        else:
-            # We get to produce `DLManagedTensorVersioned` now. Note that
-            # our_own_dlpack_version is the max version that the *producer*
-            # supports and fills in the `DLManagedTensorVersioned::version`
-            # field
-            if max_version[0] >= __dlpack_version__[0]:
-                if dl_device is not None and dl_device != self.__dlpack_device__():
-                    raise BufferError("dl_device of different type not supported")
-                if copy is not None and copy:
-                    raise BufferError("copy not yet supported")
-                return self._to_dlpack_versioned()
-            elif max_version[0] < 1:
-                return self.__ctypes_handle__to_dlpack()
-            else:
-                raise BufferError(f"Unsupported max_version {max_version}")
+        if max_version[0] >= __dlpack_version__[0]:
+            return self._to_dlpack_versioned()
+        raise BufferError(f"Unsupported max_version {max_version}")
 
 
 _set_class_tensor(Tensor)
