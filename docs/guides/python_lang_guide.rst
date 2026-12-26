@@ -187,8 +187,8 @@ that map to raw memory pointers:
    compile_kernel = tvm_ffi.get_global_func("my_compiler.compile_kernel")
    compile_kernel(workspace)
 
-When a third-party class cannot define or be monkey-patched with that protocol, add an exact-class
-handler during application setup:
+When a third-party class cannot define or be monkey-patched with that protocol, register a
+handler during application setup with :py:func:`tvm_ffi.register_opaque_ptr_handler`:
 
 .. code-block:: python
 
@@ -202,11 +202,12 @@ handler during application setup:
            self.address = address
 
 
-   tvm_ffi.core._OPAQUE_PTR_HANDLERS[ForeignWorkspace] = lambda workspace: workspace.address
+   tvm_ffi.register_opaque_ptr_handler(ForeignWorkspace, lambda workspace: workspace.address)
 
-Configure ``tvm_ffi.core._OPAQUE_PTR_HANDLERS`` before instances of those classes are passed to FFI,
-then treat the mapping as read-only while FFI calls are running. Dispatch matches exact classes
-rather than subclasses, and a class's own ``__tvm_ffi_opaque_ptr__`` takes precedence.
+Register handlers before instances of those classes (or their subclasses) are passed to FFI,
+then treat the registry as read-only while FFI calls are running. Lookup walks ``__mro__``
+so registering a base class covers its subclasses (most specific registration wins), and a
+class's own ``__tvm_ffi_opaque_ptr__`` protocol still takes precedence.
 
 Container Types
 ---------------

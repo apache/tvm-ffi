@@ -104,6 +104,7 @@ Global Registry
   register_error
   register_object
   register_global_func
+  register_opaque_ptr_handler
   get_global_func
   get_global_func_metadata
   init_ffi_api
