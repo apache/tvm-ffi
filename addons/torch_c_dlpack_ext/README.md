@@ -27,3 +27,14 @@ to run JIT-compilation.
 ```bash
 pip install torch-c-dlpack-ext
 ```
+
+## Wheels
+
+The platform wheels bundle the compiled module for PyTorch 2.4 to 2.9. PyTorch 2.10 and
+later provide the DLPack exchange API themselves, so there this package loads nothing.
+
+A pure-Python `py3-none-any` wheel is published as well. Installers select it on
+interpreters and platforms that have no platform wheel, such as free-threaded Python, so
+that a package depending on `torch-c-dlpack-ext` installs there without a source build.
+It carries no compiled module: with PyTorch 2.10 or later none is needed, and with an older
+PyTorch `tvm-ffi` falls back to JIT-compiling one as described above.
