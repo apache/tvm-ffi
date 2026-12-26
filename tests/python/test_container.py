@@ -367,6 +367,23 @@ def test_list_insert_index_normalization() -> None:
     assert tuple(lst) == (0, 1, 2, 3, 4)
 
 
+def test_list_insert_index_protocol() -> None:
+    class Index:
+        def __index__(self) -> int:
+            return -1
+
+    lst = tvm_ffi.List([1, 3])
+    lst.insert(Index(), 2)
+    assert tuple(lst) == (1, 2, 3)
+
+
+def test_list_insert_rejects_out_of_bounds_float() -> None:
+    lst = tvm_ffi.List([1, 2])
+    with pytest.raises(TypeError):
+        lst.insert(10.5, 3)  # ty: ignore[invalid-argument-type]
+    assert tuple(lst) == (1, 2)
+
+
 def test_list_error_cases() -> None:
     lst = tvm_ffi.List([1, 2, 3])
 

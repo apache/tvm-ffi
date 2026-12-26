@@ -320,8 +320,9 @@ class List(core.CContainerBase, core.Object, MutableSequence[T]):
         normalized_index = normalize_index(len(self), index)
         _ffi_api.ListErase(self, normalized_index)
 
-    def insert(self, index: int, value: T) -> None:
+    def insert(self, index: SupportsIndex, value: T) -> None:
         """Insert value before index."""
+        index = operator.index(index)
         length = len(self)
         if index < 0:
             index = max(0, index + length)
