@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from tvm_ffi.utils.lockfile import FileLock
@@ -85,6 +86,30 @@ def test_exception_in_context_manager() -> None:
         lock2 = FileLock(str(lock_path))
         assert lock2.acquire() is True
         lock2.release()
+
+
+def test_blocking_acquire_deadline(tmp_path: Path) -> None:
+    """A lock released after the deadline cannot be acquired on a late retry."""
+    lock = FileLock(str(tmp_path / "test.lock"))
+    with (
+        patch("tvm_ffi.utils.lockfile.time") as clock,
+        patch.object(lock, "acquire", side_effect=[False, True]) as acquire,
+    ):
+        clock.time.return_value = 0.0
+        clock.monotonic.side_effect = [0.0, 0.0, 1.0]
+        with pytest.raises(TimeoutError, match="Failed to acquire lock"):
+            lock.blocking_acquire(timeout=1.0, poll_interval=2.0)
+        clock.sleep.assert_called_once_with(1.0)
+        acquire.assert_called_once_with()
+
+
+def test_blocking_acquire_zero_timeout(tmp_path: Path) -> None:
+    """A zero timeout still allows an immediate acquisition."""
+    lock = FileLock(str(tmp_path / "test.lock"))
+    try:
+        assert lock.blocking_acquire(timeout=0)
+    finally:
+        lock.release()
 
 
 def test_concurrent_access() -> None:
