@@ -171,7 +171,9 @@ def convert(value: Any) -> Any:  # noqa: PLR0911,PLR0912
         return value
     elif hasattr(value, "__tvm_ffi_opaque_ptr__"):
         return value
-    elif type(value) in core._OPAQUE_PTR_HANDLERS:
+    elif core._OPAQUE_PTR_HANDLERS and any(
+        cls in core._OPAQUE_PTR_HANDLERS for cls in type(value).__mro__
+    ):
         return value
     elif isinstance(value, (ctypes._Pointer, _CTYPES_CARG_TYPE)):
         return ctypes.cast(value, ctypes.c_void_p)

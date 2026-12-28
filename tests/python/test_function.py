@@ -19,6 +19,7 @@ from __future__ import annotations
 import ctypes
 import gc
 import sys
+import threading
 from typing import Any
 
 import numpy as np
@@ -552,6 +553,83 @@ def test_function_with_high_bit_opaque_ptr() -> None:
             fecho(RegisteredPtr(-1))
     finally:
         del handlers[RegisteredPtr]
+
+
+def test_register_opaque_ptr_handler_mro_and_precedence() -> None:
+    """register_opaque_ptr_handler matches subclasses via MRO while respecting protocol precedence."""
+
+    class BaseHandle:
+        def __init__(self, address: int) -> None:
+            self.address = address
+
+    class DerivedHandle(BaseHandle):
+        pass
+
+    class OverrideHandle(BaseHandle):
+        pass
+
+    class ProtocolOverrideHandle(BaseHandle):
+        def __tvm_ffi_opaque_ptr__(self) -> int:
+            return 0xBEEF
+
+    with pytest.raises(TypeError):
+        tvm_ffi.register_opaque_ptr_handler("not_a_type", lambda x: 0)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        tvm_ffi.register_opaque_ptr_handler(BaseHandle, 123)  # type: ignore[arg-type]
+
+    handlers = tvm_ffi.core._OPAQUE_PTR_HANDLERS
+    tvm_ffi.register_opaque_ptr_handler(BaseHandle, lambda value: value.address)
+    tvm_ffi.register_opaque_ptr_handler(OverrideHandle, lambda value: value.address + 0x10)
+    try:
+        fecho = tvm_ffi.get_global_func("testing.echo")
+        schema = tvm_ffi.core.TypeSchema.from_annotation(ctypes.c_void_p)
+
+        base = BaseHandle(0x1000)
+        derived = DerivedHandle(0x2000)
+        override = OverrideHandle(0x3000)
+        proto = ProtocolOverrideHandle(0x4000)
+
+        for obj, expected in (
+            (base, 0x1000),
+            (derived, 0x2000),
+            (override, 0x3010),
+            (proto, 0xBEEF),
+        ):
+            res = fecho(obj)
+            assert isinstance(res, ctypes.c_void_p)
+            assert res.value == expected
+            schema.check_value(obj)
+            assert tvm_ffi.convert(obj) is obj
+
+        # Subclass MRO resolution is cached per-thread without mutating _OPAQUE_PTR_HANDLERS.
+        assert DerivedHandle not in handlers
+
+        # Multi-threaded calls exercise cold factory population and warm TLS handler hits.
+        errors: list[BaseException] = []
+
+        def worker(offset: int) -> None:
+            try:
+                for step in range(4):
+                    addr_base = 0x10000 + offset + step
+                    addr_derived = 0x20000 + offset + step
+                    addr_override = 0x30000 + offset + step
+                    assert fecho(BaseHandle(addr_base)).value == addr_base
+                    assert fecho(DerivedHandle(addr_derived)).value == addr_derived
+                    assert fecho(OverrideHandle(addr_override)).value == addr_override + 0x10
+                    assert fecho(ProtocolOverrideHandle(addr_base)).value == 0xBEEF
+            except BaseException as err:
+                errors.append(err)
+
+        threads = [threading.Thread(target=worker, args=(tid * 0x100,)) for tid in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert not errors
+        assert DerivedHandle not in handlers
+    finally:
+        handlers.pop(BaseHandle, None)
+        handlers.pop(OverrideHandle, None)
 
 
 def test_function_with_dlpack_data_type_protocol() -> None:

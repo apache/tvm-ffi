@@ -671,25 +671,68 @@ cdef int TVMFFIPyArgSetterFFIOpaquePtrCompatible_(
 
 
 _OPAQUE_PTR_HANDLERS = {}
-"""Map exact Python classes to their setup-time opaque-pointer handlers.
+"""Map Python classes to their setup-time opaque-pointer handlers.
 
-Populate this dictionary before instances of registered classes are passed to
-TVM FFI, then treat it as read-only while FFI calls are running.
+Use :func:`tvm_ffi.register_opaque_ptr_handler` to populate this mapping before
+instances of registered classes (or their subclasses) are passed to TVM FFI,
+then treat it as read-only while FFI calls are running.
 """
 
 
+def register_opaque_ptr_handler(type_cls: type, handler: object) -> None:
+    """Register a setup-time handler converting instances of ``type_cls`` to opaque pointers.
+
+    Lookup walks ``type(arg).__mro__`` so registering a base class also covers its
+    subclasses (most specific class wins). A class's own ``__tvm_ffi_opaque_ptr__``
+    protocol still takes precedence. Register handlers during application setup
+    before instances of ``type_cls`` or its subclasses are passed to TVM FFI.
+
+    Parameters
+    ----------
+    type_cls
+        The Python class (or base class) to match against argument MROs.
+    handler
+        A callable ``handler(obj) -> int`` returning the raw pointer address as an integer.
+    """
+    if not isinstance(type_cls, type):
+        raise TypeError(f"type_cls must be a class, got {type(type_cls).__name__}")
+    if not callable(handler):
+        raise TypeError(f"handler must be callable, got {type(handler).__name__}")
+    _OPAQUE_PTR_HANDLERS[type_cls] = handler
+
+
+class _OpaquePtrHandlerTLS(threading.local):
+    """Per-thread cache mapping concrete argument types to opaque-pointer handlers."""
+
+    def __init__(self):
+        self.handlers = {}
+
+
+cdef object _TLS_OPAQUE_PTR_HANDLERS = _OpaquePtrHandlerTLS()
+
+
 cdef object _lookup_opaque_ptr_handler(object type_cls):
-    """Return the setup-time exact-class opaque pointer handler, if present."""
-    return _OPAQUE_PTR_HANDLERS.get(type_cls)
+    """Return the setup-time opaque pointer handler for ``type_cls`` via MRO lookup."""
+    if not _OPAQUE_PTR_HANDLERS:
+        return None
+    cdef object handler = _OPAQUE_PTR_HANDLERS.get(type_cls)
+    if handler is not None:
+        return handler
+    cdef object base
+    for base in type_cls.__mro__[1:]:
+        handler = _OPAQUE_PTR_HANDLERS.get(base)
+        if handler is not None:
+            return handler
+    return None
 
 
 cdef int TVMFFIPyArgSetterOpaquePtrHandler_(
     TVMFFIPyArgSetter* handle, TVMFFIPyCallContext* ctx,
     PyObject* py_arg, TVMFFIAny* out
 ) except -1:
-    """Use the exact-class handler installed during application setup."""
+    """Use the per-thread cached opaque-pointer handler populated by TVMFFICyArgSetterFactory."""
     cdef object arg = <object>py_arg
-    cdef object func = _OPAQUE_PTR_HANDLERS[type(arg)]
+    cdef object func = (<dict>_TLS_OPAQUE_PTR_HANDLERS.handlers)[type(arg)]
     cdef unsigned long long ulong_ptr = <unsigned long long>func(arg)
     out.type_index = kTVMFFIOpaquePtr
     out.v_ptr = <void*>ulong_ptr
@@ -1026,7 +1069,9 @@ cdef public int TVMFFICyArgSetterFactory(PyObject* value, TVMFFIPyArgSetter* out
     if hasattr(arg_class, "__tvm_ffi_opaque_ptr__"):
         out.func = TVMFFIPyArgSetterFFIOpaquePtrCompatible_
         return 0
-    if _lookup_opaque_ptr_handler(arg_class) is not None:
+    opaque_ptr_handler = _lookup_opaque_ptr_handler(arg_class)
+    if opaque_ptr_handler is not None:
+        (<dict>_TLS_OPAQUE_PTR_HANDLERS.handlers)[arg_class] = opaque_ptr_handler
         out.func = TVMFFIPyArgSetterOpaquePtrHandler_
         return 0
     if isinstance(arg, (ctypes._Pointer, _CTYPES_CARG_TYPE)):
