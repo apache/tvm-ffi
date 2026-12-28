@@ -71,6 +71,7 @@ jobs:
         include:
           - {os: ubuntu-latest, arch: x86_64, linux_image: manylinux_2_28, build_sdist: "true"}
           - {os: ubuntu-24.04-arm, arch: aarch64, linux_image: manylinux_2_28, build_sdist: "false"}
+          - {os: ubuntu-24.04-riscv, arch: riscv64, linux_image: manylinux_2_39, build_sdist: "false"}
           - {os: windows-latest, arch: AMD64, linux_image: "", build_sdist: "false"}
           - {os: macos-latest, arch: arm64, linux_image: "", build_sdist: "false"}
 

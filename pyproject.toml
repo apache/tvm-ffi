@@ -261,7 +261,7 @@ test-command = "pytest {package}/tests/python -vvs"
 test-groups = ["test"]
 
 [tool.cibuildwheel.linux]
-archs = ["x86_64", "aarch64"]
+archs = ["x86_64", "aarch64", "riscv64"]
 
 [tool.cibuildwheel.macos]
 archs = ["x86_64", "arm64"]
@@ -280,6 +280,18 @@ before-test = "uv pip install torch"
 UV_INDEX = "https://pypi.nvidia.com/nvtorch_oot_nightly/"
 UV_NO_CONFIG = "1"
 UV_PRERELEASE = "allow"
+
+[[tool.cibuildwheel.overrides]]
+# Public PyPI lacks riscv64 wheels for cython, torch, numpy, and ml_dtypes.
+# Use the RISE wheel index as an extra index while keeping source fallback.
+# Remove once official riscv64 wheels are on PyPI.
+select = "*-manylinux_riscv64"
+
+[tool.cibuildwheel.overrides.environment]
+PIP_EXTRA_INDEX_URL = "https://pypi.riseproject.dev/simple"
+PIP_PREFER_BINARY = "true"
+UV_EXTRA_INDEX_URL = "https://pypi.riseproject.dev/simple"
+UV_INDEX_STRATEGY = "unsafe-best-match"
 
 [tool.ty.environment]
 python-version = "3.9"

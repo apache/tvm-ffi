@@ -141,6 +141,7 @@ jobs:
         include:
           - {os: ubuntu-latest, arch: x86_64, python_version: '3.14t'}
           - {os: ubuntu-24.04-arm, arch: aarch64, python_version: '3.14'}
+          - {os: ubuntu-24.04-riscv, arch: riscv64, python_version: '3.14'}
           - {os: windows-latest, arch: AMD64, python_version: '3.9'}
           - {os: macos-latest, arch: arm64, python_version: '3.13'}
 
@@ -198,6 +199,10 @@ jobs:
       - name: Build and install python package
         env:
           CMAKE_BUILD_PARALLEL_LEVEL: ${{ steps.env_vars.outputs.cpu_count }}
+          PIP_EXTRA_INDEX_URL: ${{ matrix.arch == 'riscv64' && 'https://pypi.riseproject.dev/simple' || '' }}
+          PIP_PREFER_BINARY: ${{ matrix.arch == 'riscv64' && 'true' || 'false' }}
+          UV_EXTRA_INDEX_URL: ${{ matrix.arch == 'riscv64' && 'https://pypi.riseproject.dev/simple' || '' }}
+          UV_INDEX_STRATEGY: ${{ matrix.arch == 'riscv64' && 'unsafe-best-match' || 'first-index' }}
         run: |
           uv pip install --reinstall --verbose --group test -e .
       - name: Run python tests
