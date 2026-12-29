@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import ctypes
 from typing import Any, NamedTuple, NoReturn
 
 import numpy.typing as npt
@@ -76,7 +77,7 @@ def test_empty_tensor_is_contiguous() -> None:
 
 
 def test_non_contiguous_tensor_attributes() -> None:
-    data: npt.NDArray[Any] = np.zeros((4, 4, 4), dtype="int16")
+    data: npt.NDArray[Any] = np.arange(64, dtype="int16").reshape(4, 4, 4)
     slice = data[1:3, :, 1:3]
     if not hasattr(slice, "__dlpack__"):
         return
@@ -88,6 +89,34 @@ def test_non_contiguous_tensor_attributes() -> None:
     assert x.size(-1) == 2
     assert not x.is_contiguous()
     assert x.strides == (16, 4, 1)
+
+    device = x.__dlpack_device__()
+    pycapsule_is_valid = ctypes.pythonapi.PyCapsule_IsValid
+    pycapsule_is_valid.argtypes = (ctypes.py_object, ctypes.c_char_p)
+    pycapsule_is_valid.restype = ctypes.c_int
+    export_cases: list[tuple[dict[str, Any], bytes]] = [
+        ({}, b"dltensor"),
+        ({"max_version": None, "dl_device": device, "copy": False}, b"dltensor"),
+        ({"max_version": (0, 8)}, b"dltensor"),
+        ({"max_version": (1, 0), "dl_device": device, "copy": False}, b"dltensor_versioned"),
+        ({"max_version": (2, 0)}, b"dltensor_versioned"),
+    ]
+    for kwargs, expected_name in export_cases:
+        capsule = x.__dlpack__(**kwargs)
+        if not pycapsule_is_valid(capsule, expected_name):
+            pytest.fail(f"Expected valid {expected_name!r} capsule for {kwargs}")
+        exported = tvm_ffi.from_dlpack(capsule)
+        np.testing.assert_equal(exported.data_ptr(), x.data_ptr())
+        np.testing.assert_equal(exported.shape, x.shape)
+        np.testing.assert_equal(exported.strides, x.strides)
+        np.testing.assert_equal(np.from_dlpack(exported), slice)
+
+    with pytest.raises(BufferError, match=r"dl_device.*does not match"):
+        x.__dlpack__(dl_device=(device[0], device[1] + 1))
+    with pytest.raises(BufferError, match=r"dl_device.*does not match"):
+        x.__dlpack__(dl_device=(tvm_ffi.DLDeviceType.kDLCUDA, 0))
+    with pytest.raises(BufferError, match="copy"):
+        x.__dlpack__(copy=True)
 
 
 def test_shape_object() -> None:
