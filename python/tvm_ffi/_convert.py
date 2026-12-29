@@ -151,7 +151,7 @@ def convert(value: Any) -> Any:  # noqa: PLR0911,PLR0912
         return core._convert_to_ffi_func(value)
     elif value is None:
         return None
-    elif hasattr(value, "__dlpack__"):
+    elif hasattr(value, "__dlpack__") and not core._uses_numpy_scalar_dlpack(type(value)):
         return core.from_dlpack(value)
     elif torch is not None and isinstance(value, torch.dtype):
         return core._convert_torch_dtype_to_ffi_dtype(value)
@@ -177,7 +177,7 @@ def convert(value: Any) -> Any:  # noqa: PLR0911,PLR0912
         return value
     elif isinstance(value, (ctypes._Pointer, _CTYPES_CARG_TYPE)):
         return ctypes.cast(value, ctypes.c_void_p)
-    elif hasattr(value, "__dlpack_device__"):
+    elif hasattr(value, "__dlpack_device__") and not hasattr(value, "__dlpack__"):
         return value
     elif hasattr(value, "__tvm_ffi_int__"):
         return value

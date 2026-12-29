@@ -665,6 +665,128 @@ def test_function_with_dlpack_device_protocol() -> None:
     assert y == device
 
 
+class _DLPackExporter:
+    """Exports a tensor that differs from the scalar value of the classes below."""
+
+    def __dlpack__(self, **kwargs: Any) -> Any:
+        return np.array([8, 9]).__dlpack__(**kwargs)
+
+    def __dlpack_device__(self) -> Any:
+        return (1, 0)
+
+
+class _ExportingInt(np.int64):
+    __dlpack__ = _DLPackExporter.__dlpack__
+    __dlpack_device__ = _DLPackExporter.__dlpack_device__
+
+
+class _ExportingMixinInt(_DLPackExporter, np.int64):
+    pass
+
+
+class _ExportingStr(np.str_):
+    __dlpack__ = _DLPackExporter.__dlpack__
+    __dlpack_device__ = _DLPackExporter.__dlpack_device__
+
+
+class _ExportingVoid(np.void):
+    __dlpack__ = _DLPackExporter.__dlpack__
+    __dlpack_device__ = _DLPackExporter.__dlpack_device__
+
+
+class _DeviceOnlyInt(np.int64):
+    __dlpack_device__ = _DLPackExporter.__dlpack_device__
+
+
+class _ExchangeAPIScalar(np.generic, tvm_ffi.core.DLTensorTestWrapper):
+    """Inherits NumPy's ``__dlpack__``, but exports through ``__dlpack_c_exchange_api__``."""
+
+    def __new__(cls, *_args: Any) -> Any:
+        return tvm_ffi.core.DLTensorTestWrapper.__new__(cls)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (np.int8(-3), -3),
+        (np.int64(3), 3),
+        (np.uint64(2**63 + 7), 2**63 + 7),
+        (np.float16(1.5), 1.5),
+        (np.float32(1.5), 1.5),
+        (np.float64(1.5), 1.5),
+        (np.str_("abc"), "abc"),
+        (np.bytes_(b"abc"), b"abc"),
+        (_DeviceOnlyInt(3), 3),
+    ],
+)
+def test_numpy_scalar_passing(value: Any, expected: Any) -> None:
+    """NumPy scalars are not tensors, even though NumPy 2.6 gives them ``__dlpack__``."""
+    fecho = tvm_ffi.get_global_func("testing.echo")
+    for result in (
+        fecho(value),
+        tvm_ffi.Array([value])[0],
+        tvm_ffi.Map({"key": value})["key"],
+        tvm_ffi.convert(lambda: value)(),
+    ):
+        assert isinstance(result, type(expected))
+        assert result == expected
+    assert not isinstance(tvm_ffi.convert(value), tvm_ffi.Tensor)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        np.bool_(True),
+        np.complex64(1 + 2j),
+        np.datetime64("2026-01-01"),
+        np.void(b"abc"),
+    ],
+)
+def test_numpy_scalar_without_ffi_type_stays_opaque(value: Any) -> None:
+    fecho = tvm_ffi.get_global_func("testing.echo")
+    assert fecho(value) is value
+    converted = tvm_ffi.convert(value)
+    if isinstance(value, np.number):
+        assert converted is value
+    else:
+        assert isinstance(converted, tvm_ffi.core.OpaquePyObject)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        _ExportingInt(3),
+        _ExportingMixinInt(3),
+        _ExportingStr("abc"),
+        # np.void(...) never returns a subclass instance, indexing an array does
+        np.zeros(1, dtype=np.dtype((_ExportingVoid, "V2")))[0],
+        _ExchangeAPIScalar(tvm_ffi.from_dlpack(np.array([8, 9]))),
+    ],
+    ids=lambda value: type(value).__name__,
+)
+def test_numpy_scalar_subclass_exporting_dlpack(value: Any) -> None:
+    """A scalar subclass that declares its own export is still a tensor."""
+    fecho = tvm_ffi.get_global_func("testing.echo")
+    results = [fecho(value), tvm_ffi.Array([value])[0], tvm_ffi.convert(lambda: value)()]
+    if isinstance(value, (np.number, str)):
+        # convert keeps numbers and strings ahead of the DLPack protocol
+        assert not isinstance(tvm_ffi.convert(value), tvm_ffi.Tensor)
+    else:
+        results.append(tvm_ffi.convert(value))
+    for result in results:
+        assert isinstance(result, tvm_ffi.Tensor)
+        assert np.from_dlpack(result).tolist() == [8, 9]
+
+
+def test_numpy_zero_dim_array_passing() -> None:
+    fecho = tvm_ffi.get_global_func("testing.echo")
+    for value in (np.array(3), np.array(1.5, dtype="float32")):
+        for result in (fecho(value), tvm_ffi.convert(value)):
+            assert isinstance(result, tvm_ffi.Tensor)
+            assert result.shape == ()
+            assert np.from_dlpack(result) == value
+
+
 def test_integral_float_variants_passing() -> None:
     fecho = tvm_ffi.get_global_func("testing.echo")
     y = fecho(np.int32(1))
