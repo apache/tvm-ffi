@@ -159,6 +159,14 @@ def test_torch_graph() -> None:
             # avoid cuda graph no capture warning
             x = x + 1
 
+        outer_stream = torch.cuda.current_stream(device_id)
+        with tvm_ffi.use_torch_stream(torch.cuda.stream(outer_stream)):
+            capture = torch.cuda.graph(torch.cuda.CUDAGraph(), stream=stream)
+            # A host read invalidates capture, so ending the graph also raises.
+            with pytest.raises(RuntimeError, match="captur"), tvm_ffi.use_torch_stream(capture):
+                x.item()
+            mod.check_stream(device_type, device_id, outer_stream.cuda_stream)
+
     run_with_gpu_lock(run_and_check)
 
 
