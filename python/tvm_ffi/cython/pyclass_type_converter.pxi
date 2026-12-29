@@ -313,7 +313,7 @@ cdef CAny _tc_convert_tensor(_TypeConverter _conv, object value, bint* changed):
     cdef object vtype = type(value)
     if isinstance(value, Tensor):
         return CAny(value)
-    if hasattr(vtype, "__dlpack__"):
+    if hasattr(vtype, "__dlpack__") and not _uses_numpy_scalar_dlpack(vtype):
         changed[0] = True
         return CAnyChecked(value, "Tensor", value)
     if os.environ.get("TVM_FFI_SKIP_DLPACK_C_EXCHANGE_API", "0") != "1":

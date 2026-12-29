@@ -931,6 +931,19 @@ cdef int TVMFFIPyArgSetterFFIValueProtocol_(
     return TVMFFIPySetArgumentGenericDispatcher(ctx, ffi_value_py_obj_ptr, out)
 
 
+# NumPy 2.6 added __dlpack__ to its scalar types, which are values rather than tensors
+_NUMPY_SCALAR_DLPACK = getattr(getattr(numpy, "generic", None), "__dlpack__", None)
+
+
+def _uses_numpy_scalar_dlpack(cls: type) -> bool:
+    """Whether cls exports DLPack only through the ``__dlpack__`` of ``numpy.generic``."""
+    return (
+        _NUMPY_SCALAR_DLPACK is not None
+        and getattr(cls, "__dlpack__", None) is _NUMPY_SCALAR_DLPACK
+        and not hasattr(cls, "__dlpack_c_exchange_api__")
+    )
+
+
 cdef _DISPATCH_TYPE_KEEP_ALIVE = set()
 cdef _DISPATCH_TYPE_KEEP_ALIVE_LOCK = threading.Lock()
 
@@ -1002,7 +1015,7 @@ cdef public int TVMFFICyArgSetterFactory(PyObject* value, TVMFFIPyArgSetter* out
     if torch is not None and isinstance(arg, torch.Tensor):
         out.func = TVMFFIPyArgSetterTorchFallback_
         return 0
-    if hasattr(arg_class, "__dlpack__"):
+    if hasattr(arg_class, "__dlpack__") and not _uses_numpy_scalar_dlpack(arg_class):
         out.func = TVMFFIPyArgSetterDLPack_
         return 0
     if isinstance(arg, bool):

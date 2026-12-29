@@ -1073,6 +1073,57 @@ class TestConvertNumpy:
         # and the value is returned as-is (no forced conversion to plain float)
         assert isinstance(result, float)
 
+    def test_numpy_scalar_is_not_tensor(self) -> None:
+        """Numpy scalars do not match Tensor, but 0-d arrays do."""
+        np = pytest.importorskip("numpy")
+        for value in (np.int64(1), np.float32(1.5), np.bool_(True), np.str_("a")):
+            with pytest.raises(TypeError, match="expected Tensor"):
+                A(tvm_ffi.Tensor).convert(value)
+            with pytest.raises(TypeError, match="Cannot convert"):
+                A(type(value))
+        result = _to_py_class_value(A(Union[tvm_ffi.Tensor, int]).convert(np.int64(42)))
+        assert type(result) is int
+        assert result == 42
+        A(str).check_value(np.str_("a"))
+        A(tvm_ffi.Tensor).check_value(np.array(1))
+
+    def test_numpy_scalar_subclass_exporting_dlpack_is_tensor(self) -> None:
+        """A numpy scalar subclass that declares its own DLPack export matches Tensor."""
+        np = pytest.importorskip("numpy")
+
+        class Exporter:
+            def __dlpack__(self, **kwargs: object) -> object:
+                return np.array([8, 9]).__dlpack__(**kwargs)
+
+            def __dlpack_device__(self) -> tuple[int, int]:
+                return (1, 0)
+
+        class Override(np.int64):
+            __dlpack__ = Exporter.__dlpack__
+            __dlpack_device__ = Exporter.__dlpack_device__
+
+        class Mixin(Exporter, np.int64):
+            pass
+
+        class DeviceOnly(np.int64):
+            __dlpack_device__ = Exporter.__dlpack_device__
+
+        class ExchangeAPI(np.generic, tvm_ffi.core.DLTensorTestWrapper):
+            def __new__(cls, *_args: object) -> object:
+                return tvm_ffi.core.DLTensorTestWrapper.__new__(cls)
+
+        tensor = tvm_ffi.from_dlpack(np.array([8, 9]))
+        for value in (Override(3), Mixin(3), ExchangeAPI(tensor)):
+            assert A(type(value)) == A(tvm_ffi.Tensor)
+            for schema in (A(tvm_ffi.Tensor), A(Union[tvm_ffi.Tensor, int])):
+                result = _to_py_class_value(schema.convert(value))
+                assert isinstance(result, tvm_ffi.Tensor)
+                assert np.from_dlpack(result).tolist() == [8, 9]
+        with pytest.raises(TypeError, match="expected Tensor"):
+            A(tvm_ffi.Tensor).check_value(DeviceOnly(3))
+        with pytest.raises(TypeError, match="Cannot convert"):
+            A(DeviceOnly)
+
 
 # ===========================================================================
 # Nested Conversion Tests (with inner-level conversions)

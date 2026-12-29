@@ -528,7 +528,11 @@ class TypeSchema:
             return TypeSchema("ctypes.c_void_p")
 
         # --- Types with __dlpack__ protocol (e.g. torch.Tensor) → Tensor ---
-        if isinstance(annotation, type) and hasattr(annotation, "__dlpack__"):
+        if (
+            isinstance(annotation, type)
+            and hasattr(annotation, "__dlpack__")
+            and not _uses_numpy_scalar_dlpack(annotation)
+        ):
             return TypeSchema("Tensor")
 
         raise TypeError(
