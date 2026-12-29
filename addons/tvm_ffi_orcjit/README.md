@@ -106,6 +106,85 @@ its `libstdc++.so.6` and optional `libstdc++_nonshared.a`, then keeps both local
 to the new JITDylib. Discovery is cached, and `load_module(..., cxx="g++-14")`
 can select a different toolchain without supplying runtime-library paths.
 
+## Experimental ELF binding
+
+On little-endian Linux AArch64 with glibc 2.36+, an optional auditor packs short
+functions from trusted shared libraries when glibc binds a PLT slot.
+The regular loader is unchanged. Build the auditor alongside the addon with
+`-DTVM_FFI_ORCJIT_BUILD_ELF_AUDIT=ON` or build it independently from this directory.
+
+```bash
+cc -std=c11 -O2 -fPIC -shared -Wl,-z,now src/ffi/elf_audit.c -o libtvm_ffi_orcjit_audit.so
+TVM_FFI_ORCJIT_LAZY_DSOS=libA.so:libB.so \
+  LD_AUDIT="$PWD/libtvm_ffi_orcjit_audit.so" ./app
+```
+
+List exact provider basenames separated by colons. The same list applies to
+lazy and eager binding. With lazy binding, the first call triggers copying.
+With eager binding (including `RTLD_NOW`), glibc binds slots at load time, so
+unused functions may also be copied. In both cases glibc stores the returned
+address in the caller's usual slot. The auditor needs no function list,
+profile, per-call hook, Python or LLVM in the binding callback.
+Copies share one aligned 2 MiB region with separate RW and RX views of a memfd.
+The original libraries own the data and GOT. The region is independent of
+the ORC object allocator and lives until process exit.
+
+Each body must be at most 1 KiB of instructions within a single file-backed
+read-execute `PT_LOAD` segment. Internal branches keep their offsets.
+Out-of-range calls use a local veneer that loads the original address into
+`x16` and branches there. For non-call exits, a bounded scan must first show
+that `x16` can be overwritten. Uncertain register use or incompatible landing
+instructions on potentially guarded pages cause native fallback. Supported
+endings include `ret`, unconditional `b` and a final call reachable by direct
+branch back to that instruction in the original body. The auditor adjusts
+in-range `adr`, `adrp` and literal references to the original addresses.
+
+At preinit the auditor opens and retains `libgcc_s.so.1` in the application's
+namespace. To copy a function with calls it needs that unwinder and an exact
+matching frame descriptor (FDE) in the GNU unwind index. It registers a rebased
+copy of the frame before returning the entry. It handles DWARF32 `zR`, `zPR`
+and `zPLR` frames with relative CFI advances and 32-bit PC-relative code
+pointers. For supported C++ frames it rebases references to the original
+personality slot and language-specific data area (LSDA). Only ULEB128 call
+sites with a verified landing pad in the copy or an explicit PC-relative
+base in the original library qualify. Unsupported encodings, displacements
+and call-site tables fall back to native code. Leaf copies have no registered
+frames or debug information.
+
+For each new PLT root, the auditor checks up to four external `bl` sites for
+one same-library callee with a supported FDE. It can copy that callee even
+without an exported symbol and redirect calls inside the new root. Discovery
+stops after one hop. Other calls retain their original targets. Existing code
+and published copies are never patched. Contention, capacity limits and new
+bindings after fork fall back to native code.
+
+### Optional non-PLT calls
+
+With `TVM_FFI_ORCJIT_GOT=1`, list **both** the caller and the provider in
+`TVM_FFI_ORCJIT_LAZY_DSOS`. The auditor also considers resolved AArch64
+`GLOB_DAT` function slots in GNU RELRO. It processes startup objects at
+preinit and pending `dlopen` groups at the next audited `dlsym` lookup
+(such as a Python extension's initialization symbol). Without a subsequent
+lookup these slots stay native. The lookup itself returns the original address.
+
+For example, a caller built with `-fno-plt` may load a function address
+with `adrp` and `ldr`, then call it with `blr`. A bounded scan gives these
+slots priority. It reads up to 64 KiB per executable segment, starting at
+the first 2 MiB region containing a copy source or at the segment start.
+It recognizes up to four intervening instructions that preserve the target
+register. A match only affects placement order. The auditor verifies the
+relocation and resolved target independently and redirects the slot, leaving
+the call instructions intact. Other eligible slots can reuse existing copies
+and start new copies within a 64 KiB budget per caller library. All copies
+share the same 2 MiB limit.
+
+This option temporarily makes individual RELRO data pages writable, restores
+read-only protection and aborts if restoration fails. It changes the value
+of function pointers read through redirected slots. Leave it off for code
+that depends on pointer identity across lookups or disallows permission
+changes. Data symbols and ordinary writable function-pointer variables are
+excluded.
+
 ## Usage
 
 ### Basic Example
