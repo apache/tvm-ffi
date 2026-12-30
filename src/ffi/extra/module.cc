@@ -151,7 +151,7 @@ Module Module::LoadFromFile(const String& file_name) {
     TVM_FFI_UNREACHABLE();
   }();
 
-  if (format == "dll" || format == "dylib" || format == "dso") {
+  if (format == "dll" || format == "dylib" || format == "dso" || format == "pyd") {
     format = "so";
   }
   String loader_name = "ffi.Module.load_from_file." + format;
