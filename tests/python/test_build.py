@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 import pathlib
+import shutil
 
 import numpy
 import pytest
@@ -316,3 +317,20 @@ def test_build_without_metadata() -> None:
 
 if __name__ == "__main__":
     pytest.main([__file__])
+
+
+def test_load_module_pyd_suffix(tmp_path: pathlib.Path) -> None:
+    """Loading a shared library with a `.pyd` suffix should reuse the `so` loader (#984)."""
+    cpp_path = pathlib.Path(__file__).parent.resolve() / "test_build.cc"
+    output_lib_path = tvm_ffi.cpp.build(
+        name="hello_pyd",
+        sources=[str(cpp_path)],
+    )
+    pyd_path = tmp_path / "hello_pyd.cp312-test.pyd"
+    shutil.copy2(output_lib_path, pyd_path)
+
+    mod: Module = tvm_ffi.load_module(pyd_path)
+    x = numpy.array([1, 2, 3, 4, 5], dtype=numpy.float32)
+    y = numpy.empty_like(x)
+    mod.add_one_cpu(x, y)
+    numpy.testing.assert_equal(x + 1, y)
