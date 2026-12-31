@@ -264,3 +264,26 @@ register_error("KeyError", KeyError)
 register_error("IndexError", IndexError)
 register_error("AssertionError", AssertionError)
 register_error("MemoryError", MemoryError)
+register_error("BufferError", BufferError)
+register_error("NotImplementedError", NotImplementedError)
+
+
+def _register_torch_errors() -> None:
+    """Map PyTorch error kinds to PyTorch exception classes.
+
+    PyTorch's DLPack tensor allocator reports a CUDA out-of-memory error with
+    its own kind. With this mapping, the error reaches Python as
+    ``torch.OutOfMemoryError``, which callers catch as
+    ``torch.cuda.OutOfMemoryError``. PyTorch has not fixed the kind name yet
+    (pytorch/pytorch#209247), so both candidate names are registered. The
+    last registration sets the name for a ``torch.OutOfMemoryError`` raised in
+    Python.
+    """
+    torch = sys.modules.get("torch")
+    out_of_memory_error = getattr(torch, "OutOfMemoryError", None)
+    if isinstance(out_of_memory_error, type):
+        register_error("OutOfMemoryError", out_of_memory_error)
+        register_error("torch.OutOfMemoryError", out_of_memory_error)
+
+
+_register_torch_errors()
